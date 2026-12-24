@@ -45,7 +45,24 @@ class ProxyRequestError(ProxyError):
         self.status_code = status_code
 
 
-class ProxyTimeoutError(ProxyError):
+class ProxyOutcomeUnknownError(ProxyError):
+    """Raised when it is not known what became of a request.
+
+    For a write: it may or may not have been applied. Raised directly when the
+    proxy answers a write with a 502 whose ``error`` is
+    ``backend_outcome_unknown`` (the request may have reached Google, but no
+    complete answer came back), or when the connection to the proxy breaks
+    under a write (issue #13). Callers must verify by re-reading the resource,
+    not assume failure.
+
+    The subclass ProxyTimeoutError is raised for a read that timed out as well.
+    That read changed nothing, but it is answered in the same words (504,
+    "Outcome unknown")."""
+
+    pass
+
+
+class ProxyTimeoutError(ProxyOutcomeUnknownError):
     """Raised when the proxy doesn't respond before the client-side timeout.
 
     The operation's outcome is unknown: a confirmation-gated mutation may

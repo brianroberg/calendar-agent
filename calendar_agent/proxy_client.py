@@ -14,6 +14,7 @@ from .exceptions import (
     ProxyError,
     ProxyForbiddenError,
     ProxyNotFoundError,
+    ProxyOutcomeUnknownError,
     ProxyRequestError,
     ProxyTimeoutError,
 )
@@ -111,6 +112,21 @@ def resolve_confirm_timeout(
 
 CONFIRM_TIMEOUT = resolve_confirm_timeout(os.environ.get("PROXY_CONFIRM_TIMEOUT"))
 
+# The ``error`` value api-proxy puts in a 502 when the request may have
+# reached Google but no complete answer came back. A request that was not sent
+# gets ``backend_error`` with the same status (issue #13).
+BACKEND_OUTCOME_UNKNOWN = "backend_outcome_unknown"
+
+# The connection to the proxy broke once it was open, so the proxy may have
+# the whole request. Named one by one rather than by a base class: ConnectError
+# is a NetworkError like three of these, and means nothing was sent.
+DROPPED_CONNECTION_ERRORS = (
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+)
+
 
 class CalendarProxyClient:
     """Client for making authenticated requests to the Calendar API proxy."""
@@ -132,9 +148,28 @@ class CalendarProxyClient:
         """Extract error message from response, with fallback to default."""
         try:
             data = response.json()
-            return data.get("detail", data.get("message", default))
-        except (ValueError, KeyError):
+        except ValueError:
             return default
+        if not isinstance(data, dict):
+            return default
+        for text in (data.get("detail"), data.get("message")):
+            if isinstance(text, str) and text:
+                return text
+        return default
+
+    def _is_backend_outcome_unknown(self, response: httpx.Response) -> bool:
+        """Whether the proxy says the request may have reached Google unanswered.
+
+        A 502 with a missing, unreadable or unrecognised ``error`` is not one:
+        it stays the upstream failure ``_handle_response`` makes of it.
+        """
+        if response.status_code != 502:
+            return False
+        try:
+            data = response.json()
+        except ValueError:
+            return False
+        return isinstance(data, dict) and data.get("error") == BACKEND_OUTCOME_UNKNOWN
 
     def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle response and raise appropriate exceptions for errors."""
@@ -178,7 +213,15 @@ class CalendarProxyClient:
         json_body: dict[str, Any] | None = None,
         timeout: float = READ_TIMEOUT,
     ) -> httpx.Response:
-        """Send one request to the proxy, mapping timeouts to ProxyTimeoutError."""
+        """Send one request to the proxy, mapping timeouts to ProxyTimeoutError.
+
+        A write the proxy answers with ``backend_outcome_unknown`` raises
+        ProxyOutcomeUnknownError. The check is here, where the method is known,
+        so that it covers every write; a read that gets the same answer changed
+        nothing and stays an ordinary upstream failure. A connection that
+        breaks under a write is the same case one step nearer, and is treated
+        the same way.
+        """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
             kwargs["params"] = params
@@ -191,7 +234,7 @@ class CalendarProxyClient:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout, connect=READ_TIMEOUT)
             ) as client:
-                return await getattr(client, method)(url, **kwargs)
+                response = await getattr(client, method)(url, **kwargs)
         except httpx.ConnectTimeout as e:
             # The request never reached the proxy: definitive failure, not an
             # unknown outcome.
@@ -206,7 +249,23 @@ class CalendarProxyClient:
                 "before retrying."
             ) from e
         except httpx.HTTPError as e:
+            if method != "get" and isinstance(e, DROPPED_CONNECTION_ERRORS):
+                raise ProxyOutcomeUnknownError(
+                    "The connection to the proxy broke before its answer arrived "
+                    f"({type(e).__name__}); the write may have been applied, or may "
+                    "still be if it is approved later. Verify by re-reading the "
+                    "resource before retrying."
+                ) from e
             raise ProxyError(f"Proxy connection failed: {e}") from e
+
+        if method != "get" and self._is_backend_outcome_unknown(response):
+            message = self._parse_error_message(
+                response, "No complete answer from Google; the write may have been applied"
+            )
+            raise ProxyOutcomeUnknownError(
+                f"{message}. Verify by re-reading the resource before retrying."
+            )
+        return response
 
     # ========== URL construction ==========
 

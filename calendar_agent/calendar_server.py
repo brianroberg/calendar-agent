@@ -52,6 +52,7 @@ from .exceptions import (
     ProxyError,
     ProxyForbiddenError,
     ProxyNotFoundError,
+    ProxyOutcomeUnknownError,
     ProxyRequestError,
     ProxyTimeoutError,
     RsvpCalendarRefusedError,
@@ -728,8 +729,9 @@ class OperationOutcome(str, Enum):
 
     ``UNKNOWN`` is a first-class outcome, not a flavour of failure: a mutation
     that timed out may still be applied when the operator approves it later
-    (issue #4). Treating it as failed is what produced the duplicate-event
-    incident. ``NOT_ATTEMPTED`` marks a bulk operation that was never sent
+    (issue #4), and one whose answer was lost on the way back may already have been
+    (issue #13). Treating the first as failed is what produced the
+    duplicate-event incident. ``NOT_ATTEMPTED`` marks a bulk operation that was never sent
     because an earlier one in the same batch came back unknown.
     """
     SUCCEEDED = "succeeded"
@@ -797,7 +799,7 @@ def format_proxy_error(e: Exception) -> str:
         return f"Operation blocked: {e}"
     if isinstance(e, ProxyNotFoundError):
         return f"Not found: {e}"
-    if isinstance(e, ProxyTimeoutError):
+    if isinstance(e, ProxyOutcomeUnknownError):
         return f"Outcome unknown: {e}"
     if isinstance(e, ProxyRequestError):
         return f"Proxy rejected the request ({e.status_code}): {e}"
@@ -815,8 +817,9 @@ def error_status_code(e: Exception) -> int:
     through a proxy 400 with its message (ProxyRequestError, e.g. /respond
     when the authenticated user is not an attendee) and also covers this
     server's own refusal to RSVP through a calendar that is not the
-    authenticated user's (RsvpCalendarRefusedError); 504 marks a timed-out
-    call whose outcome is unknown; 502 covers upstream proxy/LLM failures,
+    authenticated user's (RsvpCalendarRefusedError); 504 marks a call
+    whose outcome is unknown (timed out, or the answer to a write was lost
+    between Google and the proxy or between the proxy and this server); 502 covers upstream proxy/LLM failures,
     including a proxy 401 (this service's own key rejected) and any other
     proxy 4xx; 500 anything unexpected.
     """
@@ -828,7 +831,7 @@ def error_status_code(e: Exception) -> int:
         return 400
     if isinstance(e, ProxyRequestError) and e.status_code == 400:
         return 400
-    if isinstance(e, ProxyTimeoutError):
+    if isinstance(e, ProxyOutcomeUnknownError):
         return 504
     if isinstance(e, ProxyAuthError | ProxyError | LLMError):
         return 502
@@ -915,9 +918,21 @@ async def verified_delete(
             OperationOutcome.FAILED, 404,
             "No such event: nothing was deleted", format_proxy_error(e),
         )
-    except ProxyTimeoutError as e:
+    except ProxyOutcomeUnknownError as e:
         claim, claim_error = "unknown", format_proxy_error(e)
         claim_status = 504
+        if isinstance(e, ProxyTimeoutError):
+            unknown_message = (
+                "Deletion outcome unknown: no response before timeout and the "
+                "event is still present; it may yet be applied when the operator "
+                "approves it. Re-verify before acting"
+            )
+        else:
+            unknown_message = (
+                "Deletion outcome unknown: the delete may have reached Google but "
+                "no complete answer came back, and the event is still present; the "
+                "deletion may yet take effect. Re-verify before acting"
+            )
     except Exception as e:
         claim, claim_error = "failed", format_proxy_error(e)
         claim_status = error_status_code(e)
@@ -935,11 +950,7 @@ async def verified_delete(
     if presence == "present":
         if claim == "unknown":
             return OperationVerdict(
-                OperationOutcome.UNKNOWN, 504,
-                "Deletion outcome unknown: no response before timeout and the "
-                "event is still present; it may yet be applied when the operator "
-                "approves it. Re-verify before acting",
-                claim_error,
+                OperationOutcome.UNKNOWN, 504, unknown_message, claim_error
             )
         if claim == "failed":
             return OperationVerdict(
@@ -976,7 +987,7 @@ async def gated_write(
             event_data=op.event_data,
             send_updates=op.send_updates,
         )
-    except ProxyTimeoutError as e:
+    except ProxyOutcomeUnknownError as e:
         return OperationVerdict(
             OperationOutcome.UNKNOWN, 504,
             f"{op.operation.value} outcome unknown", format_proxy_error(e),
@@ -1370,9 +1381,9 @@ async def delete_event(
     The proxy requires operator confirmation for deletes: the request blocks
     while a human approves it. A 403 here means the operator rejected the
     deletion (or never answered); a 504 means the outcome is unknown — this
-    server got no response before its timeout and the event is still present,
-    or the verifying re-read failed. A 200 is only ever returned after the
-    re-read shows the event gone (404/410, or ``status: cancelled``).
+    server got no response before its timeout, or the answer was lost on the
+    way back, and the event is still present; or the verifying re-read failed.
+    A 200 is only ever returned after the re-read shows the event gone (404/410, or ``status: cancelled``).
     """
     try:
         client = get_calendar_client()
@@ -1434,8 +1445,8 @@ async def respond_to_event(
     server passes through as 400 with that message in ``error``. Like other
     mutations, the proxy blocks while a human operator approves the RSVP:
     403 means it was rejected (or the operator never answered); 504 means
-    no response before this server's timeout and the outcome is unknown --
-    verify by re-reading the event.
+    the outcome is unknown (no response before this server's timeout, or the
+    answer was lost on the way back) -- verify by re-reading the event.
     """
     try:
         await require_own_calendar_for_rsvp(calendar_id)
@@ -1727,9 +1738,10 @@ async def bulk_actions(request: BulkActionsRequest):
     Every mutation blocks while a human operator approves it, so a bulk
     request can legitimately take several minutes (up to ~330s per gated
     operation). Once one operation comes back with an unknown outcome, the
-    operator is not answering: the remaining operations are not sent (each
-    would hold the connection another full timeout and enqueue another
-    approval) and are reported as ``not_attempted``.
+    operator is not answering or the answer was lost: the remaining
+    operations are not sent (each could hold the connection another full
+    timeout, enqueue another approval, or end up unknown too) and are reported
+    as ``not_attempted``.
     """
     try:
         client = get_calendar_client()
@@ -1765,9 +1777,8 @@ async def bulk_actions(request: BulkActionsRequest):
             codes.append(verdict.status_code)
             if verdict.outcome is OperationOutcome.UNKNOWN:
                 stop_reason = (
-                    f"the {op.operation.value} of {op.event_id} timed out with its "
-                    "outcome unknown (the operator is not answering), so nothing "
-                    "further was queued for approval"
+                    f"the {op.operation.value} of {op.event_id} came back with its "
+                    "outcome unknown, so nothing further was sent"
                 )
 
         body = BulkActionsResponse(
