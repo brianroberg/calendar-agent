@@ -42,6 +42,12 @@ NOT_SENT = {
     "error": "backend_error",
     "message": "Could not reach upstream calendar.example (ConnectError); the request was not sent",
 }
+LOOKUP_FAILED = {
+    "error": "backend_error",
+    "message": (
+        "The lookup before the write failed, so the write was not sent: " + UNKNOWN_MESSAGE
+    ),
+}
 
 EVENTS_PATH = "/calendars/primary/events"
 EVENT_PATH = f"{EVENTS_PATH}/e1"
@@ -251,6 +257,12 @@ def test_a_detail_that_is_not_text_does_not_hide_the_message(client_no_mocks, pr
         pytest.param((502, ["backend_outcome_unknown"]), id="json-list"),
         pytest.param((502, "backend_outcome_unknown"), id="json-string"),
         pytest.param((502, b"null"), id="json-null"),
+        # What the proxy sends when a read it makes before the write failed:
+        # the message speaks of an unknown outcome, but the write was not sent.
+        pytest.param((502, LOOKUP_FAILED), id="lookup-before-the-write-failed"),
+        pytest.param(
+            (502, NOT_SENT | {"details": "backend_outcome_unknown"}), id="value-in-another-field"
+        ),
         pytest.param((500, UNKNOWN), id="other-status"),
     ],
 )

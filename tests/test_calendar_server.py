@@ -657,7 +657,9 @@ class TestEventDeleteEndpoint:
         data = response.json()
         assert data["success"] is False
         assert data["outcome"] == "unknown"
-        assert "unknown" in data["message"].lower()
+        # A timeout keeps its own wording: the approval may still be waiting.
+        assert "no response before timeout" in data["message"]
+        assert "when the operator approves it" in data["message"]
 
     def test_delete_timeout_but_event_gone_is_success(self, client, mock_proxy_client):
         """Approved after this server gave up, but before the re-read: the
