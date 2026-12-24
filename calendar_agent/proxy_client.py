@@ -152,7 +152,10 @@ class CalendarProxyClient:
             return default
         if not isinstance(data, dict):
             return default
-        return data.get("detail", data.get("message", default))
+        for text in (data.get("detail"), data.get("message")):
+            if isinstance(text, str) and text:
+                return text
+        return default
 
     def _is_backend_outcome_unknown(self, response: httpx.Response) -> bool:
         """Whether the proxy says the request may have reached Google unanswered.

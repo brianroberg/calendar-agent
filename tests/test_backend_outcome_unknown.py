@@ -213,6 +213,33 @@ class TestBulkActions:
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [
+        {"message": None},
+        {"message": ""},
+        {"message": {"code": 1}},
+        {"detail": {"code": 1}},
+        {"detail": None},
+    ],
+    ids=["message-null", "message-empty", "message-object", "detail-object", "detail-null"],
+)
+def test_a_message_that_is_not_text_gets_the_default(client_no_mocks, proxy, extra):
+    proxy.write = (502, {"error": "backend_outcome_unknown"} | extra)
+    response = send(client_no_mocks, *EVENT_WRITES["create"])
+    assert response.status_code == 504
+    assert response.json()["error"] == (
+        "Outcome unknown: No complete answer from Google; the write may have been "
+        "applied. Verify by re-reading the resource before retrying."
+    )
+
+
+def test_a_detail_that_is_not_text_does_not_hide_the_message(client_no_mocks, proxy):
+    proxy.write = (502, UNKNOWN | {"detail": {"code": 1}})
+    response = send(client_no_mocks, *EVENT_WRITES["create"])
+    assert UNKNOWN_MESSAGE in response.json()["error"]
+
+
+@pytest.mark.parametrize(
     "answer",
     [
         pytest.param((502, {"message": "no error field"}), id="missing"),
