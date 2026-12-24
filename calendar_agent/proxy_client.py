@@ -118,8 +118,8 @@ CONFIRM_TIMEOUT = resolve_confirm_timeout(os.environ.get("PROXY_CONFIRM_TIMEOUT"
 BACKEND_OUTCOME_UNKNOWN = "backend_outcome_unknown"
 
 # The connection to the proxy broke once it was open, so the proxy may have
-# the whole request. Named one by one: other httpx errors (ConnectError, for
-# one, a NetworkError like three of these) mean the request was not sent.
+# the whole request. Named one by one rather than by a base class: ConnectError
+# is a NetworkError like three of these, and means nothing was sent.
 DROPPED_CONNECTION_ERRORS = (
     httpx.ReadError,
     httpx.WriteError,

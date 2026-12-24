@@ -46,13 +46,18 @@ class ProxyRequestError(ProxyError):
 
 
 class ProxyOutcomeUnknownError(ProxyError):
-    """Raised when a write may or may not have been applied.
+    """Raised when it is not known what became of a request.
 
-    Raised directly when the proxy answers a write with a 502 whose ``error``
-    is ``backend_outcome_unknown`` (the request may have reached Google, but
-    no complete answer came back), or when the connection to the proxy breaks
-    under a write (issue #13). Callers must verify by
-    re-reading the resource, not assume failure."""
+    For a write: it may or may not have been applied. Raised directly when the
+    proxy answers a write with a 502 whose ``error`` is
+    ``backend_outcome_unknown`` (the request may have reached Google, but no
+    complete answer came back), or when the connection to the proxy breaks
+    under a write (issue #13). Callers must verify by re-reading the resource,
+    not assume failure.
+
+    The subclass ProxyTimeoutError is raised for a read that timed out as well.
+    That read changed nothing, but it is answered in the same words (504,
+    "Outcome unknown")."""
 
     pass
 
