@@ -148,9 +148,11 @@ class CalendarProxyClient:
         """Extract error message from response, with fallback to default."""
         try:
             data = response.json()
-            return data.get("detail", data.get("message", default))
-        except (ValueError, KeyError):
+        except ValueError:
             return default
+        if not isinstance(data, dict):
+            return default
+        return data.get("detail", data.get("message", default))
 
     def _is_backend_outcome_unknown(self, response: httpx.Response) -> bool:
         """Whether the proxy says the request may have reached Google unanswered.

@@ -221,6 +221,9 @@ class TestBulkActions:
         pytest.param((502, b"<html>Bad Gateway</html>"), id="not-json"),
         pytest.param((502, b"\xff\xfe"), id="not-text"),
         pytest.param((502, b""), id="empty"),
+        pytest.param((502, ["backend_outcome_unknown"]), id="json-list"),
+        pytest.param((502, "backend_outcome_unknown"), id="json-string"),
+        pytest.param((502, b"null"), id="json-null"),
         pytest.param((500, UNKNOWN), id="other-status"),
     ],
 )
