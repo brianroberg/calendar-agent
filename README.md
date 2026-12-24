@@ -255,7 +255,7 @@ Every endpoint returns a body with a `success` field, and on failure an
 | `404` | The calendar or event does not exist (the proxy's message is in `error`). When verifying a deletion this is the *expected* answer: the event is gone |
 | `422` | Request validation failed: an unknown field or query key, a missing required field, or a bad value — nothing was sent upstream. Same `success: false` / `error` envelope as every other failure, plus FastAPI's `detail` list (see below). A `PUT`/`PATCH` body that would forward nothing (`{}`, all-null values, or only read-only keys) is rejected this way too, and a bulk `update`/`patch` with a missing or empty `updates` payload rejects the **whole batch**, before any operation runs |
 | `502` | The proxy or LLM backend failed; the proxy answered 401 (this service's own key was rejected) or a 4xx other than 400/403/404 (its message is in `error`); or, on a delete, the proxy claimed success for an event that is still present on re-read |
-| `504` | **The outcome is unknown**: no response before this server's timeout and the resource is still present, or the verifying re-read itself failed. A confirmation-gated mutation may still complete if approved later. Verify by re-reading the resource; never issue a compensating mutation on the strength of a `504` |
+| `504` | **The outcome is unknown**: no response before this server's timeout, or the proxy answered a write with `502` and `error: "backend_outcome_unknown"` (the write may have reached Google, but no complete answer came back); for a delete, also that the re-read still shows the event or itself failed. The `error` starts `Outcome unknown:` unless only a delete's re-read failed. A timed-out mutation may still complete if approved later; one whose answer was lost may already have been applied. Verify by re-reading the resource (after a create, look for the event in a list or search); never issue a compensating mutation on the strength of a `504` |
 
 Mutation envelopes (`DELETE …/events/{id}` and each `/bulk-actions` result)
 also carry an `outcome` of `succeeded` / `failed` / `unknown` (bulk only:
@@ -678,8 +678,9 @@ event afterwards and decides from that:
 | anything but 403/404 | gone (`404`/`410`, or `status: cancelled`) | `200` | `succeeded` |
 | success | still present | `502` | `failed` (the 2026-08-07 incident shape: a claim of success for work that has not happened) |
 | timed out | still present | `504` | `unknown` — may yet be applied when the operator approves; re-verify before acting |
+| `502` with `error: "backend_outcome_unknown"` (Google's answer was lost) | still present | `504` | `unknown` — may yet take effect; re-verify before acting |
 | anything | re-read failed | `504` | `unknown` — nothing established |
-| error (`5xx`, `4xx`) | still present | that error's code | `failed` |
+| any other error (`5xx`, `4xx`) | still present | that error's code | `failed` |
 | `403` rejected | *(not re-read — the proxy dropped it)* | `403` | `failed` |
 | `404` no such event | *(not re-read — nothing to delete)* | `404` | `failed` |
 
@@ -1160,8 +1161,8 @@ Each result carries an `outcome`:
 |-----------|---------|
 | `succeeded` | Known to have happened (deletes: the re-read showed the event gone) |
 | `failed` | Known not to have happened (rejected, absent, upstream error, or a delete whose re-read still shows the event) |
-| `unknown` | Timed out and **may still be applied** when the operator approves it — re-read the event before doing anything about it |
-| `not_attempted` | Never sent: an earlier operation in the batch came back `unknown`, which means the operator is not answering, and each further gated operation would have held the connection another full timeout and queued another approval. Re-issue these in a new request once the unknown one is settled |
+| `unknown` | Timed out and **may still be applied** when the operator approves it, or sent on by the proxy without a complete answer from Google and **may already have been applied**, or a delete whose re-read failed — re-read the event before doing anything about it |
+| `not_attempted` | Never sent: an earlier operation in the batch came back `unknown`, which means the operator is not answering or Google's answer was lost; each further gated operation could have held the connection another full timeout, queued another approval, or ended `unknown` too. Re-issue these in a new request once the unknown one is settled |
 
 The envelope's `success` is true only when every operation succeeded;
 otherwise `error` summarises the counts (`"2 of 3 operations did not
