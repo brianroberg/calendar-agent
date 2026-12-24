@@ -729,7 +729,7 @@ class OperationOutcome(str, Enum):
 
     ``UNKNOWN`` is a first-class outcome, not a flavour of failure: a mutation
     that timed out may still be applied when the operator approves it later
-    (issue #4), and one whose answer from Google was lost may already have been
+    (issue #4), and one whose answer was lost on the way back may already have been
     (issue #13). Treating the first as failed is what produced the
     duplicate-event incident. ``NOT_ATTEMPTED`` marks a bulk operation that was never sent
     because an earlier one in the same batch came back unknown.
@@ -818,8 +818,8 @@ def error_status_code(e: Exception) -> int:
     when the authenticated user is not an attendee) and also covers this
     server's own refusal to RSVP through a calendar that is not the
     authenticated user's (RsvpCalendarRefusedError); 504 marks a call
-    whose outcome is unknown (timed out, or the proxy lost Google's answer to
-    a write); 502 covers upstream proxy/LLM failures,
+    whose outcome is unknown (timed out, or the answer to a write was lost
+    between Google and the proxy or between the proxy and this server); 502 covers upstream proxy/LLM failures,
     including a proxy 401 (this service's own key rejected) and any other
     proxy 4xx; 500 anything unexpected.
     """
@@ -1381,8 +1381,8 @@ async def delete_event(
     The proxy requires operator confirmation for deletes: the request blocks
     while a human approves it. A 403 here means the operator rejected the
     deletion (or never answered); a 504 means the outcome is unknown — this
-    server got no response before its timeout, or the proxy lost Google's
-    answer, and the event is still present; or the verifying re-read failed.
+    server got no response before its timeout, or the answer was lost on the
+    way back, and the event is still present; or the verifying re-read failed.
     A 200 is only ever returned after the re-read shows the event gone (404/410, or ``status: cancelled``).
     """
     try:
@@ -1446,7 +1446,7 @@ async def respond_to_event(
     mutations, the proxy blocks while a human operator approves the RSVP:
     403 means it was rejected (or the operator never answered); 504 means
     the outcome is unknown (no response before this server's timeout, or the
-    proxy lost Google's answer) -- verify by re-reading the event.
+    answer was lost on the way back) -- verify by re-reading the event.
     """
     try:
         await require_own_calendar_for_rsvp(calendar_id)
@@ -1738,7 +1738,7 @@ async def bulk_actions(request: BulkActionsRequest):
     Every mutation blocks while a human operator approves it, so a bulk
     request can legitimately take several minutes (up to ~330s per gated
     operation). Once one operation comes back with an unknown outcome, the
-    operator is not answering or Google's answer was lost: the remaining
+    operator is not answering or the answer was lost: the remaining
     operations are not sent (each could hold the connection another full
     timeout, enqueue another approval, or end up unknown too) and are reported
     as ``not_attempted``.

@@ -135,9 +135,12 @@ uv run pytest --cov=calendar_agent  # With coverage
   timeout (outcome unknown — the mutation may still complete if approved)
 - Use its base class `ProxyOutcomeUnknownError` when the proxy answers a write
   with 502 and `error: "backend_outcome_unknown"` (issue #13): it may have
-  reached Google, but no complete answer came back. Catch the base class
-  wherever `unknown` is decided. The check is in `CalendarProxyClient._send`
-  and skips GETs, so a new write method that uses `_send` is covered and a
+  reached Google, but no complete answer came back. The same goes for a write
+  whose connection to the proxy breaks (`DROPPED_CONNECTION_ERRORS`, four
+  httpx errors by name; a write that could not connect was not sent and stays
+  `ProxyError`). Catch the base class
+  wherever `unknown` is decided. Both checks are in `CalendarProxyClient._send`
+  and skip GETs, so a new write method that uses `_send` is covered and a
   read stays a plain `ProxyError`. A 502 with `backend_error`, with `error`
   missing or unrecognised, or with a body that is not JSON is a plain
   `ProxyError` too. `tests/test_backend_outcome_unknown.py` pins this
@@ -178,12 +181,12 @@ uv run pytest --cov=calendar_agent  # With coverage
   Never collapse `unknown` into `failed`: a timed-out mutation may still be
   applied when the operator approves it (treating that as failure is what
   produced the duplicate-event incident in issue #4), and one whose answer
-  from Google was lost may already have been applied (issue #13)
+  was lost on the way back may already have been applied (issue #13)
 - **Deletes are verified server-side** (`verified_delete`): the proxy's
   answer is a claim; the re-read (`event_presence`: gone / present /
   inconclusive) decides. 200 only after the event is observed gone; a
   success claim with the event still present is 502/`failed`; a timeout or a
-  `backend_outcome_unknown` with it still present is 504/`unknown`; an
+  lost answer (`ProxyOutcomeUnknownError`) with it still present is 504/`unknown`; an
   unreadable re-read is 504/`unknown`.
   403 and 404 from the delete are definitive and skip the re-read
 - `/bulk-actions` status is `bulk_status_code(codes)`, ranked by
@@ -191,7 +194,7 @@ uv run pytest --cov=calendar_agent  # With coverage
   The envelope `error` is always set when any item did not succeed
   (`bulk_error_summary`). After the first `unknown` outcome the loop stops
   and the remaining items are `not_attempted` (the operator is not
-  answering, or Google's answer was lost; each further gated call could hold
+  answering, or the answer was lost; each further gated call could hold
   the connection another full `CONFIRM_TIMEOUT`, queue another approval, or
   end `unknown` too)
 - Mutations use `CONFIRM_TIMEOUT` (env `PROXY_CONFIRM_TIMEOUT`, default

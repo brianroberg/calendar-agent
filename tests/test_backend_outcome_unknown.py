@@ -1,22 +1,29 @@
-"""api-proxy's ``backend_outcome_unknown`` 502 (issue #13).
+"""A write whose answer was lost is unknown, not failed (issue #13).
 
 The proxy answers 502 both when a request was not sent to Google
 (``error: backend_error``) and when it was sent but no complete answer came
 back (``error: backend_outcome_unknown``). A write in the second case may have
 been applied, so reporting it as failed invites a retry and a duplicate event.
+The same holds one step nearer, when the connection to the proxy itself breaks
+after the write was sent.
 
-These tests run the real routes and the real proxy client; only the HTTP
-transport to the proxy is replaced, by a handler that records what was sent.
+These tests run the real routes and the real proxy client; the HTTP transport
+to the proxy is replaced by a handler that records what was sent, or, in
+``TestRealSocket``, the proxy is a loopback server that takes the request and
+hangs up.
 """
 
 import functools
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 
 from calendar_agent import calendar_server
 from calendar_agent.proxy_client import CalendarProxyClient
+from tests.factories import AUTH_USER_EMAIL
 
 EVENT = {"id": "e1", "status": "confirmed", "summary": "Planning (made up)"}
 EVENT_BODY = {
@@ -58,16 +65,20 @@ BULK_OPS = {
 
 
 class FakeProxy:
-    """Answers the client's requests; ``write`` and ``read`` are (status, content)."""
+    """Answers the client's requests; ``write`` and ``read`` are (status, content),
+    or an httpx error class to raise instead of answering."""
 
     def __init__(self):
-        self.write: tuple[int, object] = (502, UNKNOWN)
-        self.read: tuple[int, object] = (200, EVENT)
+        self.write: tuple[int, object] | type[httpx.HTTPError] = (502, UNKNOWN)
+        self.read: tuple[int, object] | type[httpx.HTTPError] = (200, EVENT)
         self.sent: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.sent.append(request.method)
-        status, content = self.read if request.method == "GET" else self.write
+        answer = self.read if request.method == "GET" else self.write
+        if isinstance(answer, type):
+            raise answer("made-up transport failure")
+        status, content = answer
         if isinstance(content, bytes):
             return httpx.Response(status, content=content)
         return httpx.Response(status, content=json.dumps(content))
@@ -229,3 +240,196 @@ def test_a_read_is_a_plain_failure(client_no_mocks, proxy, path):
     data = response.json()
     assert data["success"] is False
     assert not data["error"].startswith("Outcome unknown")
+
+
+# The connection broke with the request possibly already read by the proxy.
+DROPPED = [
+    httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError,
+]
+# Nothing was written to the proxy.
+NOT_CONNECTED = [
+    httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError,
+    httpx.UnsupportedProtocol, httpx.LocalProtocolError,
+]
+
+
+@pytest.mark.parametrize("error", DROPPED)
+class TestConnectionToTheProxyDropped:
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_is_unknown_and_sent_once(
+        self, client_no_mocks, proxy, write, error
+    ):
+        proxy.write = error
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 504
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"].startswith("Outcome unknown: ")
+        assert "before retrying" in data["error"]
+        assert len(proxy.sent) == 1
+
+    def test_delete_with_the_event_still_present_is_unknown(
+        self, client_no_mocks, proxy, error
+    ):
+        proxy.write = error
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert response.json()["error"].startswith("Outcome unknown: ")
+        assert proxy.sent == ["DELETE", "GET"]
+
+    def test_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy, error):
+        proxy.write = error
+        proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 200
+        assert response.json()["outcome"] == "succeeded"
+        assert proxy.sent == ["DELETE", "GET"]
+
+    def test_dropped_re_read_establishes_nothing(self, client_no_mocks, proxy, error):
+        proxy.write = (200, {"success": True})
+        proxy.read = error
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert "could not re-read" in response.json()["message"]
+        assert proxy.sent == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("operation", BULK_OPS)
+    def test_bulk_item_is_unknown_and_stops_the_batch(
+        self, client_no_mocks, proxy, operation, error
+    ):
+        proxy.write = error
+        operations = [BULK_OPS[operation], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        assert [r["outcome"] for r in response.json()["results"]] == ["unknown", "not_attempted"]
+        assert len(proxy.writes) == 1
+
+    @pytest.mark.parametrize("path", ["/calendars", "/calendars/primary", EVENTS_PATH, EVENT_PATH])
+    def test_a_read_is_a_plain_failure(self, client_no_mocks, proxy, path, error):
+        proxy.read = error
+        response = send(client_no_mocks, "GET", path)
+        assert response.status_code == 502
+        assert "Outcome unknown" not in response.json()["error"]
+
+    def test_ownership_read_before_an_rsvp_is_not_attempted(
+        self, client_no_mocks, proxy, error
+    ):
+        proxy.read = error
+        response = send(
+            client_no_mocks, "POST", f"/calendars/{AUTH_USER_EMAIL}/events/e1/respond",
+            {"response_status": "accepted"},
+        )
+        assert response.status_code == 502
+        assert "Outcome unknown" not in response.json()["error"]
+        assert "not attempted and nothing was sent" in response.json()["error"]
+        assert proxy.sent == ["GET"]
+
+
+@pytest.mark.parametrize("error", NOT_CONNECTED)
+class TestWriteThatNeverLeft:
+    """The four dropped-connection errors are named; these are not among them."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_stays_failed(self, client_no_mocks, proxy, write, error):
+        proxy.write = error
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 502
+        assert "Outcome unknown" not in response.json()["error"]
+        assert len(proxy.sent) == 1
+
+    def test_delete_stays_failed(self, client_no_mocks, proxy, error):
+        proxy.write = error
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 502
+        assert response.json()["outcome"] == "failed"
+        assert proxy.sent == ["DELETE", "GET"]
+
+    def test_bulk_items_stay_failed(self, client_no_mocks, proxy, error):
+        proxy.write = error
+        response = send(
+            client_no_mocks, "POST", "/bulk-actions", {"operations": list(BULK_OPS.values())}
+        )
+        assert response.status_code == 502
+        assert [r["outcome"] for r in response.json()["results"]] == ["failed"] * 3
+        assert len(proxy.writes) == 3
+
+
+class _HangUpHandler(BaseHTTPRequestHandler):
+    """Reads the whole request, records it, and hangs up on a write: before
+    answering, or part-way through a 200. A GET is answered in full unless
+    ``server.hang_up_on_reads``."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _take(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.received.append((self.command, body))
+        self.close_connection = True
+        content = json.dumps(EVENT).encode()
+        whole = self.command == "GET" and not self.server.hang_up_on_reads
+        if not whole and not self.server.start_the_answer:
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content if whole else content[:5])
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _take
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture(params=[False, True], ids=["no-answer", "answer-cut-off"])
+def hanging_proxy(request, monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HangUpHandler)
+    server.daemon_threads = True
+    server.received = []
+    server.hang_up_on_reads = False
+    server.start_the_answer = request.param
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(
+        calendar_server,
+        "get_calendar_client",
+        lambda: CalendarProxyClient(
+            proxy_url=f"http://127.0.0.1:{server.server_port}", api_key="k"
+        ),
+    )
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+class TestRealSocket:
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write(self, client_no_mocks, hanging_proxy, write):
+        method, path, body = EVENT_WRITES[write]
+        response = send(client_no_mocks, method, path, body)
+        assert response.status_code == 504
+        assert response.json()["error"].startswith("Outcome unknown: ")
+        assert [command for command, _ in hanging_proxy.received] == [method]
+        assert json.loads(hanging_proxy.received[0][1])  # the whole body arrived
+
+    def test_delete(self, client_no_mocks, hanging_proxy):
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert [command for command, _ in hanging_proxy.received] == ["DELETE", "GET"]
+
+    def test_bulk(self, client_no_mocks, hanging_proxy):
+        operations = [BULK_OPS["update"], BULK_OPS["delete"]]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        assert [r["outcome"] for r in response.json()["results"]] == ["unknown", "not_attempted"]
+        assert [command for command, _ in hanging_proxy.received] == ["PUT"]
+
+    def test_read(self, client_no_mocks, hanging_proxy):
+        hanging_proxy.hang_up_on_reads = True
+        response = send(client_no_mocks, "GET", EVENT_PATH)
+        assert response.status_code == 502
+        assert "Outcome unknown" not in response.json()["error"]

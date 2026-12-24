@@ -49,8 +49,9 @@ class ProxyOutcomeUnknownError(ProxyError):
     """Raised when a write may or may not have been applied.
 
     Raised directly when the proxy answers a write with a 502 whose ``error``
-    is ``backend_outcome_unknown``: the request may have reached Google, but
-    no complete answer came back (issue #13). Callers must verify by
+    is ``backend_outcome_unknown`` (the request may have reached Google, but
+    no complete answer came back), or when the connection to the proxy breaks
+    under a write (issue #13). Callers must verify by
     re-reading the resource, not assume failure."""
 
     pass

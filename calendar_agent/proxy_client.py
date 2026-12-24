@@ -117,6 +117,16 @@ CONFIRM_TIMEOUT = resolve_confirm_timeout(os.environ.get("PROXY_CONFIRM_TIMEOUT"
 # gets ``backend_error`` with the same status (issue #13).
 BACKEND_OUTCOME_UNKNOWN = "backend_outcome_unknown"
 
+# The connection to the proxy broke once it was open, so the proxy may have
+# the whole request. Named one by one: other httpx errors (ConnectError, for
+# one, a NetworkError like three of these) mean the request was not sent.
+DROPPED_CONNECTION_ERRORS = (
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.CloseError,
+    httpx.RemoteProtocolError,
+)
+
 
 class CalendarProxyClient:
     """Client for making authenticated requests to the Calendar API proxy."""
@@ -203,7 +213,9 @@ class CalendarProxyClient:
         A write the proxy answers with ``backend_outcome_unknown`` raises
         ProxyOutcomeUnknownError. The check is here, where the method is known,
         so that it covers every write; a read that gets the same answer changed
-        nothing and stays an ordinary upstream failure.
+        nothing and stays an ordinary upstream failure. A connection that
+        breaks under a write is the same case one step nearer, and is treated
+        the same way.
         """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
@@ -232,6 +244,13 @@ class CalendarProxyClient:
                 "before retrying."
             ) from e
         except httpx.HTTPError as e:
+            if method != "get" and isinstance(e, DROPPED_CONNECTION_ERRORS):
+                raise ProxyOutcomeUnknownError(
+                    "The connection to the proxy broke before its answer arrived "
+                    f"({type(e).__name__}); the write may have been applied, or may "
+                    "still be if it is approved later. Verify by re-reading the "
+                    "resource before retrying."
+                ) from e
             raise ProxyError(f"Proxy connection failed: {e}") from e
 
         if method != "get" and self._is_backend_outcome_unknown(response):
