@@ -52,8 +52,8 @@ from .exceptions import (
     ProxyError,
     ProxyForbiddenError,
     ProxyNotFoundError,
+    ProxyOutcomeUnknownError,
     ProxyRequestError,
-    ProxyTimeoutError,
     RsvpCalendarRefusedError,
 )
 from .llm_service import get_llm_service
@@ -797,7 +797,7 @@ def format_proxy_error(e: Exception) -> str:
         return f"Operation blocked: {e}"
     if isinstance(e, ProxyNotFoundError):
         return f"Not found: {e}"
-    if isinstance(e, ProxyTimeoutError):
+    if isinstance(e, ProxyOutcomeUnknownError):
         return f"Outcome unknown: {e}"
     if isinstance(e, ProxyRequestError):
         return f"Proxy rejected the request ({e.status_code}): {e}"
@@ -815,8 +815,9 @@ def error_status_code(e: Exception) -> int:
     through a proxy 400 with its message (ProxyRequestError, e.g. /respond
     when the authenticated user is not an attendee) and also covers this
     server's own refusal to RSVP through a calendar that is not the
-    authenticated user's (RsvpCalendarRefusedError); 504 marks a timed-out
-    call whose outcome is unknown; 502 covers upstream proxy/LLM failures,
+    authenticated user's (RsvpCalendarRefusedError); 504 marks a call
+    whose outcome is unknown (timed out, or the proxy lost Google's answer to
+    a write); 502 covers upstream proxy/LLM failures,
     including a proxy 401 (this service's own key rejected) and any other
     proxy 4xx; 500 anything unexpected.
     """
@@ -828,7 +829,7 @@ def error_status_code(e: Exception) -> int:
         return 400
     if isinstance(e, ProxyRequestError) and e.status_code == 400:
         return 400
-    if isinstance(e, ProxyTimeoutError):
+    if isinstance(e, ProxyOutcomeUnknownError):
         return 504
     if isinstance(e, ProxyAuthError | ProxyError | LLMError):
         return 502
@@ -915,7 +916,7 @@ async def verified_delete(
             OperationOutcome.FAILED, 404,
             "No such event: nothing was deleted", format_proxy_error(e),
         )
-    except ProxyTimeoutError as e:
+    except ProxyOutcomeUnknownError as e:
         claim, claim_error = "unknown", format_proxy_error(e)
         claim_status = 504
     except Exception as e:
@@ -976,7 +977,7 @@ async def gated_write(
             event_data=op.event_data,
             send_updates=op.send_updates,
         )
-    except ProxyTimeoutError as e:
+    except ProxyOutcomeUnknownError as e:
         return OperationVerdict(
             OperationOutcome.UNKNOWN, 504,
             f"{op.operation.value} outcome unknown", format_proxy_error(e),

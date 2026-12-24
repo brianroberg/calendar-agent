@@ -14,6 +14,7 @@ from .exceptions import (
     ProxyError,
     ProxyForbiddenError,
     ProxyNotFoundError,
+    ProxyOutcomeUnknownError,
     ProxyRequestError,
     ProxyTimeoutError,
 )
@@ -111,6 +112,11 @@ def resolve_confirm_timeout(
 
 CONFIRM_TIMEOUT = resolve_confirm_timeout(os.environ.get("PROXY_CONFIRM_TIMEOUT"))
 
+# The ``error`` value api-proxy puts in a 502 when the request may have
+# reached Google but no complete answer came back. A request that was not sent
+# gets ``backend_error`` with the same status (issue #13).
+BACKEND_OUTCOME_UNKNOWN = "backend_outcome_unknown"
+
 
 class CalendarProxyClient:
     """Client for making authenticated requests to the Calendar API proxy."""
@@ -135,6 +141,20 @@ class CalendarProxyClient:
             return data.get("detail", data.get("message", default))
         except (ValueError, KeyError):
             return default
+
+    def _is_backend_outcome_unknown(self, response: httpx.Response) -> bool:
+        """Whether the proxy says the request may have reached Google unanswered.
+
+        A 502 with a missing, unreadable or unrecognised ``error`` is not one:
+        it stays the upstream failure ``_handle_response`` makes of it.
+        """
+        if response.status_code != 502:
+            return False
+        try:
+            data = response.json()
+        except ValueError:
+            return False
+        return isinstance(data, dict) and data.get("error") == BACKEND_OUTCOME_UNKNOWN
 
     def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle response and raise appropriate exceptions for errors."""
@@ -178,7 +198,13 @@ class CalendarProxyClient:
         json_body: dict[str, Any] | None = None,
         timeout: float = READ_TIMEOUT,
     ) -> httpx.Response:
-        """Send one request to the proxy, mapping timeouts to ProxyTimeoutError."""
+        """Send one request to the proxy, mapping timeouts to ProxyTimeoutError.
+
+        A write the proxy answers with ``backend_outcome_unknown`` raises
+        ProxyOutcomeUnknownError. The check is here, where the method is known,
+        so that it covers every write; a read that gets the same answer changed
+        nothing and stays an ordinary upstream failure.
+        """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
             kwargs["params"] = params
@@ -191,7 +217,7 @@ class CalendarProxyClient:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(timeout, connect=READ_TIMEOUT)
             ) as client:
-                return await getattr(client, method)(url, **kwargs)
+                response = await getattr(client, method)(url, **kwargs)
         except httpx.ConnectTimeout as e:
             # The request never reached the proxy: definitive failure, not an
             # unknown outcome.
@@ -207,6 +233,15 @@ class CalendarProxyClient:
             ) from e
         except httpx.HTTPError as e:
             raise ProxyError(f"Proxy connection failed: {e}") from e
+
+        if method != "get" and self._is_backend_outcome_unknown(response):
+            message = self._parse_error_message(
+                response, "No complete answer from Google; the write may have been applied"
+            )
+            raise ProxyOutcomeUnknownError(
+                f"{message}. Verify by re-reading the resource before retrying."
+            )
+        return response
 
     # ========== URL construction ==========
 
