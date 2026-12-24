@@ -54,6 +54,7 @@ from .exceptions import (
     ProxyNotFoundError,
     ProxyOutcomeUnknownError,
     ProxyRequestError,
+    ProxyTimeoutError,
     RsvpCalendarRefusedError,
 )
 from .llm_service import get_llm_service
@@ -919,6 +920,18 @@ async def verified_delete(
     except ProxyOutcomeUnknownError as e:
         claim, claim_error = "unknown", format_proxy_error(e)
         claim_status = 504
+        if isinstance(e, ProxyTimeoutError):
+            unknown_message = (
+                "Deletion outcome unknown: no response before timeout and the "
+                "event is still present; it may yet be applied when the operator "
+                "approves it. Re-verify before acting"
+            )
+        else:
+            unknown_message = (
+                "Deletion outcome unknown: the delete may have reached Google but "
+                "no complete answer came back, and the event is still present; the "
+                "deletion may yet take effect. Re-verify before acting"
+            )
     except Exception as e:
         claim, claim_error = "failed", format_proxy_error(e)
         claim_status = error_status_code(e)
@@ -936,11 +949,7 @@ async def verified_delete(
     if presence == "present":
         if claim == "unknown":
             return OperationVerdict(
-                OperationOutcome.UNKNOWN, 504,
-                "Deletion outcome unknown: no response before timeout and the "
-                "event is still present; it may yet be applied when the operator "
-                "approves it. Re-verify before acting",
-                claim_error,
+                OperationOutcome.UNKNOWN, 504, unknown_message, claim_error
             )
         if claim == "failed":
             return OperationVerdict(
@@ -1766,9 +1775,8 @@ async def bulk_actions(request: BulkActionsRequest):
             codes.append(verdict.status_code)
             if verdict.outcome is OperationOutcome.UNKNOWN:
                 stop_reason = (
-                    f"the {op.operation.value} of {op.event_id} timed out with its "
-                    "outcome unknown (the operator is not answering), so nothing "
-                    "further was queued for approval"
+                    f"the {op.operation.value} of {op.event_id} came back with its "
+                    "outcome unknown, so nothing further was sent"
                 )
 
         body = BulkActionsResponse(

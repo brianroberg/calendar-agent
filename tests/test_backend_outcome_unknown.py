@@ -134,6 +134,14 @@ class TestDelete:
         assert data["error"].startswith("Outcome unknown: ")
         assert proxy.sent == ["DELETE", "GET"]
 
+    def test_message_does_not_blame_a_timeout_or_the_operator(self, client_no_mocks, proxy):
+        """The operator has already approved this one; waiting for an approval
+        would be the wrong thing to do about it."""
+        message = send(client_no_mocks, "DELETE", EVENT_PATH).json()["message"]
+        assert message.startswith("Deletion outcome unknown: ")
+        assert "timeout" not in message
+        assert "operator" not in message
+
     def test_event_gone_is_success(self, client_no_mocks, proxy):
         proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
         response = send(client_no_mocks, "DELETE", EVENT_PATH)
@@ -170,6 +178,16 @@ class TestBulkActions:
         assert data["not_attempted_count"] == 1
         assert data["error_count"] == 0
         assert len(proxy.writes) == 1
+
+    def test_not_attempted_reason_does_not_blame_a_timeout_or_the_operator(
+        self, client_no_mocks, proxy
+    ):
+        operations = [BULK_OPS["update"], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        reason = response.json()["results"][1]["error"]
+        assert reason.startswith("Not attempted: ")
+        assert "timed out" not in reason
+        assert "operator" not in reason
 
     @pytest.mark.parametrize("operation", BULK_OPS)
     def test_backend_error_is_failed_and_the_batch_goes_on(
