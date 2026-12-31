@@ -544,3 +544,13 @@ def test_sending_again_names_the_409_whose_read_shows_no_event(subtests):
     with subtests.test("it is not to be read as nothing there"):
         assert "something may hold the id" in again
         assert "look the event up" in again
+
+
+def test_claude_md_bounds_the_504_after_a_409_as_the_readme_does():
+    """ "Very probably holds it" is true where the proxy passes ids on
+    (second review of pull request #22, item 2)."""
+    claude_md = " ".join(CLAUDE_MD_PATH.read_text().split())
+    bullet = claude_md[claude_md.index("- A 409 under an id chosen in this request"):]
+    bullet = bullet[:bullet.index("- The 409 and that 504")]
+    assert "where the proxy passes ids on" in bullet
+    assert "behind a proxy that drops ids nothing is under the id" in bullet

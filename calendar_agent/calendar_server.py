@@ -1522,23 +1522,27 @@ async def create_event(
             )
         if id_in_use and event_id is None and state is EventIdState.UNCONFIRMED:
             # The id was made here for this create and sent once, so a 409
-            # for it is not a refusal like another: the event this create
-            # made very probably holds the id, and the read did not show it
-            # (or a deleted one). Callers read a 4xx as "not made", so this
-            # is answered as an unknown create is.
+            # for it is not a refusal like another: where the proxy passes
+            # ids on, the event this create made very probably holds the id,
+            # and the read did not show it (or a deleted one). Callers read
+            # a 4xx as "not made", so this is answered as an unknown create
+            # is. Behind a proxy that drops ids nothing is under the id, and
+            # the text says that too.
             return JSONResponse(
                 status_code=504,
                 content=EventCreateResponse(
                     success=False,
                     event=None,
                     error=(
-                        f"Outcome unknown: the proxy answered 409 to this create ({e}), "
-                        "which is how Google refuses an event id that is already in "
-                        "use. The id was chosen by this server for this request and "
-                        "sent once, so an event made by this request very probably "
-                        "exists under requested_event_id; a read by that id did not "
-                        "show it. Look the event up, by that id and in a list or "
-                        "search, before creating it again."
+                        f"Outcome unknown: the proxy answered 409 to this create ({e}). "
+                        "The id was chosen by this server for this request and sent "
+                        "once. Where the proxy passes ids on to Google, a 409 is how "
+                        "an id already in use is refused, so an event made by this "
+                        "request very probably exists under requested_event_id. "
+                        "Behind a proxy that drops ids nothing is under that id, and "
+                        "an event made by this request would be under another. "
+                        f"{about_the_read} Look the event up, by that id and in a "
+                        "list or search, before creating it again."
                     ),
                     requested_event_id=requested_id,
                     event_id_state=state,

@@ -256,9 +256,12 @@ uv run pytest --cov=calendar_agent  # With coverage
   is `exists` and the event goes in `existing_event`, not in `event`
 - A 409 under an id chosen in this request whose read shows neither the
   event nor a cancelled one is answered 504 with an `Outcome unknown:`
-  error (review of pull request #22): the id was sent once, so the event
-  this create made very probably holds it, and callers read a 4xx as "not
-  made". Under an id the caller named the same proxy answer stays a 409
+  error (review of pull request #22): the id was sent once, so, where the
+  proxy passes ids on, the event this create made very probably holds it
+  (behind a proxy that drops ids nothing is under the id, and an event this
+  create made would be under another; the error text says both), and callers
+  read a 4xx as "not made". Under an id the caller named the same proxy
+  answer stays a 409, whose text says something may hold the id
 - The 409 and that 504 are returned by the route itself; `error_status_code`
   still maps a proxy 409 on the other writes to 502
 - An `id` in the request body stays in `GOOGLE_READ_ONLY_EVENT_FIELDS` and is

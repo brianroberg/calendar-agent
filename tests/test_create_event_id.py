@@ -1088,6 +1088,40 @@ class TestAnIdAlreadyInUse:
         assert "is on the calendar" not in error
         if isinstance(body, dict):
             assert body["message"] in error
+        # "Very probably exists" is said for a proxy that passes ids on, and
+        # the other case is said beside it (second review, item 2).
+        assert "Where the proxy passes ids on to Google" in error
+        assert "Behind a proxy that drops ids nothing is under that id" in error
+        assert "which is how Google refuses" not in error
+        assert read_sentence(read) in error
+
+    def test_the_words_of_the_504_fit_a_proxy_that_drops_ids_too(
+        self, client_no_mocks, older_proxy, monkeypatch
+    ):
+        """The server-chosen side of test_the_words_claim_only_what_the_proxy_said:
+        a proxy that drops ids answers a bare 409 and nothing was made. The
+        504 does not say an event is under the id; it says where that would
+        hold and where it would not (second review of pull request #22,
+        item 2)."""
+        monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        older_proxy.create_applies = False
+        older_proxy.create_answer = (409, {"error": "backend_error", "message": "Conflict"})
+        response = create(client_no_mocks)
+        assert older_proxy.events == {}
+        assert response.status_code == 504
+        data = response.json()
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["error"] == (
+            "Outcome unknown: the proxy answered 409 to this create (Conflict). "
+            "The id was chosen by this server for this request and sent once. "
+            "Where the proxy passes ids on to Google, a 409 is how an id already "
+            "in use is refused, so an event made by this request very probably "
+            "exists under requested_event_id. Behind a proxy that drops ids "
+            "nothing is under that id, and an event made by this request would "
+            "be under another. The read of the event by that id answered that "
+            "nothing is under it. Look the event up, by that id and in a list or "
+            "search, before creating it again."
+        )
 
     @pytest.mark.parametrize("body", IN_USE_ANSWERS)
     def test_a_live_event_under_an_id_chosen_here_is_this_creates(
