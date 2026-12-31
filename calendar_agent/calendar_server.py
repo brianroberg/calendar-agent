@@ -1407,10 +1407,15 @@ async def create_event(
     except Exception as e:
         error = format_proxy_error(e)
         state, found = EventIdState.UNCONFIRMED, None
-        # The create was sent and its answer does not say what became of it:
-        # lost or unreadable, or a 5xx, which Google can send after making
-        # the event. One read by the id says more.
-        if client is not None and isinstance(e, ProxyOutcomeUnknownError | ProxyServerError):
+        # A 409 is Google refusing the create because the id is in use, by an
+        # event that may since have been deleted.
+        id_in_use = isinstance(e, ProxyRequestError) and e.status_code == 409
+        # Otherwise the create was sent and its answer does not say what
+        # became of it: lost or unreadable, or a 5xx, which Google can send
+        # after making the event. Either way one read by the id says more.
+        if client is not None and (
+            id_in_use or isinstance(e, ProxyOutcomeUnknownError | ProxyServerError)
+        ):
             state, found = await read_event_by_requested_id(client, calendar_id, requested_id)
         if state is EventIdState.EXISTS and event_id is None:
             # The id was made here for this create and sent once, so the
@@ -1426,7 +1431,22 @@ async def create_event(
                     "it, so it was created."
                 ],
             )
-        if state is EventIdState.EXISTS:
+        if id_in_use:
+            error = f"Event id already in use: the proxy answered 409 ({e}). " + {
+                EventIdState.EXISTS: (
+                    "An event with the requested id is on the calendar and is "
+                    "shown in existing_event."
+                ),
+                EventIdState.DELETED: (
+                    "The requested id belongs to a deleted event, shown in "
+                    "existing_event."
+                ),
+                EventIdState.UNCONFIRMED: (
+                    "A read of the event by that id did not show it, so what "
+                    "holds the id is not known."
+                ),
+            }[state]
+        elif state is EventIdState.EXISTS:
             error += (
                 " An event with the requested id is on the calendar and is shown "
                 "in existing_event; whether this request or an earlier one made "
@@ -1434,17 +1454,17 @@ async def create_event(
             )
         elif state is EventIdState.DELETED:
             error += " The requested id belongs to a deleted event, shown in existing_event."
-        return error_response(
-            EventCreateResponse(
-                success=False,
-                event=None,
-                error=error,
-                requested_event_id=requested_id,
-                event_id_state=state,
-                existing_event=found,
-            ),
-            e,
+        body = EventCreateResponse(
+            success=False,
+            event=None,
+            error=error,
+            requested_event_id=requested_id,
+            event_id_state=state,
+            existing_event=found,
         )
+        if id_in_use:
+            return JSONResponse(status_code=409, content=body.model_dump())
+        return error_response(body, e)
 
 
 @app.get(

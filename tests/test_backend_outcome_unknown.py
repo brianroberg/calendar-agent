@@ -877,14 +877,17 @@ class TestRealSocketUndecodableErrorAnswer:
         undecodable_proxy.write_status = status
         method, path, body = EVENT_WRITES[write]
         response = send(client_no_mocks, method, path, body)
-        assert response.status_code == ERROR_STATUSES[status]
+        # A 409 to a create says the id it was sent under is in use. It is
+        # answered 409, after a read of the event (issue #18).
+        id_in_use = write == "create" and status == 409
+        assert response.status_code == (409 if id_in_use else ERROR_STATUSES[status])
         data = response.json()
         assert data["success"] is False
         assert "Outcome unknown" not in data["error"]
         assert f"answered {status}" in data["error"]
         assert "could not be decoded" in data["error"]
         assert [command for command, _ in undecodable_proxy.received] == requests_for(
-            write, read_back=status >= 500
+            write, read_back=status >= 500 or id_in_use
         )
 
     @pytest.mark.parametrize("status", [403, 404])

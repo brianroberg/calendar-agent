@@ -599,3 +599,197 @@ class TestAnOlderProxyAndNoUsableAnswer:
         data = response.json()
         assert data["event_id_state"] == "unconfirmed"
         assert data["error"] == error_of_an_update(client_no_mocks, older_proxy)
+
+
+def lose_the_answer(proxy: StandInProxy) -> None:
+    """The next create's answer is lost, and so is the read after it."""
+    proxy.create_answer = httpx.ReadError
+    proxy.read_answer = httpx.ReadError
+
+
+def answer_normally(proxy: StandInProxy) -> None:
+    proxy.create_applies = True
+    proxy.create_answer = None
+    proxy.read_answer = None
+
+
+IN_USE_ANSWERS = [
+    pytest.param(ID_IN_USE, id="googles-409"),
+    pytest.param({"error": "backend_error", "message": "Conflict"}, id="another-409"),
+    pytest.param(b"<html>Conflict</html>", id="409-not-json"),
+]
+
+
+class TestSendingACreateAgainUnderTheSameId:
+    def test_when_the_first_one_landed_no_second_event_is_made(self, client_no_mocks, proxy):
+        lose_the_answer(proxy)
+        first = create(client_no_mocks)
+        assert first.status_code == 504
+        event_id = first.json()["requested_event_id"]
+        assert first.json()["event_id_state"] == "unconfirmed"
+        assert list(proxy.events) == [event_id]  # it did land
+
+        answer_normally(proxy)
+        proxy.requests.clear()
+        second = create(client_no_mocks, event_id=event_id)
+
+        assert list(proxy.events) == [event_id]  # and there is still one
+        assert proxy.methods == ["POST", "GET"]
+        assert second.status_code == 409
+        data = second.json()
+        assert set(data) == CREATE_KEYS
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["requested_event_id"] == event_id
+        assert data["event_id_state"] == "exists"
+        assert data["existing_event"] == proxy.events[event_id]
+        assert data["existing_event"]["summary"] == BODY["summary"]
+        assert "already in use" in data["error"]
+        assert data["warnings"] == []
+
+    def test_when_the_first_one_did_not_land_the_event_is_made_once(
+        self, client_no_mocks, proxy
+    ):
+        lose_the_answer(proxy)
+        proxy.create_applies = False
+        first = create(client_no_mocks)
+        assert first.status_code == 504
+        event_id = first.json()["requested_event_id"]
+        assert proxy.events == {}
+
+        answer_normally(proxy)
+        second = create(client_no_mocks, event_id=event_id)
+
+        assert second.status_code == 200
+        data = second.json()
+        assert data["success"] is True
+        assert data["event"]["id"] == event_id
+        assert data["event_id_state"] == "created"
+        assert list(proxy.events) == [event_id]
+
+    def test_against_an_older_proxy_it_makes_a_second_event_and_says_the_id_was_not_used(
+        self, client_no_mocks, older_proxy
+    ):
+        """No protection without api-proxy's side of this: the answer must
+        not suggest there was any."""
+        lose_the_answer(older_proxy)
+        first = create(client_no_mocks)
+        assert first.status_code == 504
+        event_id = first.json()["requested_event_id"]
+        assert first.json()["event_id_state"] == "unconfirmed"
+
+        answer_normally(older_proxy)
+        second = create(client_no_mocks, event_id=event_id)
+
+        assert second.status_code == 200
+        data = second.json()
+        assert data["success"] is True
+        assert data["event_id_state"] == "not_used"
+        assert data["event"]["id"] == "googlechosen002"
+        assert data["requested_event_id"] == event_id
+        assert list(older_proxy.events) == ["googlechosen001", "googlechosen002"]
+
+
+class TestAnIdAlreadyInUse:
+    """A 409 says the id is taken, possibly by a deleted event. The event is
+    read by the id before anything is said about what holds it."""
+
+    @pytest.mark.parametrize("body", IN_USE_ANSWERS)
+    def test_a_live_event_holds_it(self, client_no_mocks, proxy, body):
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Earlier"}
+        proxy.create_answer = (409, body)
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert response.status_code == 409
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["event_id_state"] == "exists"
+        assert data["existing_event"] == proxy.events["0a1v9"]
+        assert "is on the calendar" in data["error"]
+
+    @pytest.mark.parametrize("body", IN_USE_ANSWERS)
+    @pytest.mark.parametrize("named_by_caller", [True, False])
+    def test_a_deleted_event_holds_it(
+        self, client_no_mocks, proxy, body, named_by_caller, monkeypatch
+    ):
+        if not named_by_caller:
+            monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Earlier"}
+        proxy.delete("0a1v9")
+        proxy.create_answer = (409, body)
+        response = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {}))
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == 409
+        data = response.json()
+        assert set(data) == CREATE_KEYS
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["event_id_state"] == "deleted"
+        assert data["existing_event"]["status"] == "cancelled"
+        assert "deleted event" in data["error"]
+        assert "is on the calendar" not in data["error"]
+        assert data["warnings"] == []
+
+    @pytest.mark.parametrize(
+        "read", [pytest.param((404, NOT_FOUND), id="not-found"), *UNREADABLE_READS]
+    )
+    @pytest.mark.parametrize("named_by_caller", [True, False])
+    def test_what_holds_it_cannot_be_read(
+        self, client_no_mocks, proxy, read, named_by_caller, monkeypatch
+    ):
+        if not named_by_caller:
+            monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Earlier"}
+        proxy.read_answer = read
+        response = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {}))
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == 409
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["existing_event"] is None
+        assert "already in use" in data["error"]
+        assert "not known" in data["error"]
+        assert "is on the calendar" not in data["error"]
+
+    @pytest.mark.parametrize("body", IN_USE_ANSWERS)
+    def test_a_live_event_under_an_id_chosen_here_is_this_creates(
+        self, client_no_mocks, proxy, body
+    ):
+        """The id was made for this create and sent once. If the create is
+        answered 409 and the event is there, the request reached Google
+        twice on the way, and the first arrival made the event."""
+        proxy.create_answer = (409, body)
+        response = create(client_no_mocks)
+        (sent_id,) = proxy.sent_ids
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
+        assert data["event"] == proxy.events[sent_id]
+        assert data["event_id_state"] == "created"
+        assert data["existing_event"] is None
+        assert len(data["warnings"]) == 1
+
+    @pytest.mark.parametrize(
+        "method,path,body",
+        [
+            ("PUT", f"{EVENTS_PATH}/e1", BODY),
+            ("PATCH", f"{EVENTS_PATH}/e1", {"summary": "Renamed"}),
+            ("POST", f"{EVENTS_PATH}/e1/respond", {"response_status": "accepted"}),
+        ],
+    )
+    def test_a_409_to_another_write_is_answered_as_before(
+        self, client_no_mocks, proxy, method, path, body
+    ):
+        proxy.create_applies = False
+        proxy.create_answer = (409, ID_IN_USE)
+        response = client_no_mocks.request(method, path, json=body)
+        assert response.status_code == 502
+        data = response.json()
+        assert set(data) == DETAIL_KEYS
+        assert data["error"] == (
+            "Proxy rejected the request (409): The requested identifier already exists."
+        )
+        assert proxy.methods == [method]
