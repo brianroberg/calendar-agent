@@ -727,8 +727,8 @@ UNREADABLE_ANSWERS = {
 class _UnreadableAnswerHandler(BaseHTTPRequestHandler):
     """Reads the whole request, records it, and answers a write with a complete
     answer whose body cannot be read (``server.unreadable``), under the status
-    ``server.write_status``. A GET is answered 200 with the event unless
-    ``server.unreadable_reads``."""
+    ``server.write_status``. A GET is answered under ``server.read_status``,
+    with the event unless ``server.unreadable_reads``."""
 
     protocol_version = "HTTP/1.1"
 
@@ -738,7 +738,9 @@ class _UnreadableAnswerHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         readable = self.command == "GET" and not self.server.unreadable_reads
         headers, content = ({}, json.dumps(EVENT).encode()) if readable else self.server.unreadable
-        self.send_response(200 if self.command == "GET" else self.server.write_status)
+        self.send_response(
+            self.server.read_status if self.command == "GET" else self.server.write_status
+        )
         for name, value in headers.items():
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(content)))
@@ -759,6 +761,7 @@ def _unreadable_proxy(monkeypatch, kind: str):
     server.unreadable = UNREADABLE_ANSWERS[kind]
     server.unreadable_reads = False
     server.write_status = 200
+    server.read_status = 200
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
@@ -930,10 +933,13 @@ class TestRealSocketUndecodableErrorAnswer:
         assert response.json()["error"].startswith("Outcome unknown: ")
         assert "could not be decoded" in response.json()["error"]
 
+    @pytest.mark.parametrize("status", [403, 404, 502])
     def test_a_read_answered_with_an_undecodable_error_is_as_before(
-        self, client_no_mocks, undecodable_proxy
+        self, client_no_mocks, undecodable_proxy, status
     ):
         undecodable_proxy.unreadable_reads = True
+        undecodable_proxy.read_status = status
         response = send(client_no_mocks, "GET", EVENT_PATH)
         assert response.status_code == 502
         assert response.json()["error"].startswith("Proxy error: Proxy connection failed")
+        assert [command for command, _ in undecodable_proxy.received] == ["GET"]
