@@ -464,3 +464,31 @@ def test_readme_says_when_a_409_to_a_create_is_answered_504(subtests):
         assert "very probably on the calendar under `requested_event_id`" in (
             " ".join(_readme_create_section().split())
         )
+
+
+def test_sending_a_create_again_is_advised_only_under_its_condition(subtests):
+    """Sending a create again under the same id protects against a second
+    event only behind a proxy that passes ids on, and a 504 or 502 does not
+    show which proxy answered. The README and the description of event_id
+    state the condition before the advice (review of pull request #22,
+    item 2)."""
+    section = " ".join(_readme_create_section().split())
+    again = section[section.index("**Sending a create again"):]
+    again = again[:again.index("Google's reference")]
+    condition = 'has already answered `"created"`'
+    with subtests.test("README: the condition comes before the parameter"):
+        assert condition in again
+        assert again.index(condition) < again.index("`?event_id=`")
+    with subtests.test("README: otherwise, the 504 row's rule"):
+        assert "do not send it again" in again
+        assert "list or search" in again
+    with subtests.test("README: a failed answer does not show which proxy"):
+        assert "looks the same" in again
+    (parameter,) = [
+        p
+        for p in app.openapi()["paths"]["/calendars/{calendar_id}/events"]["post"]["parameters"]
+        if p["name"] == "event_id"
+    ]
+    with subtests.test("/openapi.json: event_id"):
+        assert "only where a successful create has already answered" in parameter["description"]
+        assert "do not send it again" in parameter["description"]

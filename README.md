@@ -592,9 +592,10 @@ Response:
 A create is sent to the proxy with an id for the new event: a random one
 this server makes for the request (a version 4 UUID as 32 hexadecimal
 digits), or the one given in the `event_id` query parameter. The answer names
-it in `requested_event_id`. The purpose is that a create whose answer was
-lost can be looked up by that id, and can be sent again under the same id
-without making a second event.
+it in `requested_event_id`. The purpose is that, behind a proxy that passes
+the id on to Google, a create whose answer was lost can be looked up by
+that id, and can be sent again under the same id without making a second
+event.
 
 **`requested_event_id` is not, on its own, the id of an event.** api-proxy
 passes the id on to Google from its pull request #41 on. An api-proxy older
@@ -631,23 +632,28 @@ id and in a list or search, before creating it again. With an id from
 proxy refused this request, and the read did not show an event under the
 id.
 
-**Sending a create again.** After a `504` or a `502` on a create, the same
-request can be sent with `?event_id=` set to that answer's
-`requested_event_id`:
+**Sending a create again under the same id protects against a second event
+only behind a proxy that passes ids on, and a failed answer does not show
+which proxy gave it:** a `504` or a `502` looks the same behind both. What
+shows it is a successful create: its answer says `"created"` when the id
+reached Google and `"not_used"` when the proxy dropped it.
 
-- With a proxy that passes ids on, Google refuses the second create if the
-  first one made the event. The answer is `409` with `"exists"` and the
-  event in `existing_event` (or `"deleted"`, if the event has been deleted
-  since). If the first one made nothing, the event is created now, under
-  that id: `200`, `"created"`.
-- With a proxy that drops ids, the second create makes a second event if the
-  first one landed, as a repeated create did before ids were sent. Its
-  answer is `200` with `"not_used"`.
+- **Where a successful create has already answered `"created"` in this
+  deployment,** a create that got a `504` or a `502` can be sent again
+  with `?event_id=` set to that answer's `requested_event_id`. Google
+  refuses the second create if the first one made the event: the answer is
+  `409` with `"exists"` and the event in `existing_event` (or `"deleted"`,
+  if the event has been deleted since). If the first one made nothing, the
+  event is created now, under that id: `200`, `"created"`.
+- **Otherwise, do not send it again.** The rule of the `504` row stands:
+  look the event up in a list or search, and create it again only when it
+  is not there. Behind a proxy that drops ids, a create sent again makes a
+  second event if the first one landed, as a repeated create did before ids
+  were sent, and its answer is `200` with `"not_used"`.
 
-Which proxy is in use shows in the answer to any successful create:
-`"created"` or `"not_used"`. Google's reference for `events.insert` says
-that a reused id is not certain to be caught when the event is created, so
-the `409` is strong protection against a second event and not a guarantee.
+Google's reference for `events.insert` says that a reused id is not
+certain to be caught when the event is created, so the `409` is strong
+protection against a second event and not a guarantee.
 
 `event_id` must follow Google's rule for an id the caller chooses, which
 api-proxy also enforces: 5 to 1024 characters, each a digit or a lowercase

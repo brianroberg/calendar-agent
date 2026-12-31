@@ -358,8 +358,12 @@ CallerEventId = Annotated[
         description=(
             "The id to create the event under, in place of one chosen by "
             "this server: 5 to 1024 characters, each a digit or a lowercase "
-            "letter from a to v. Meant for sending a create again under the "
-            "requested_event_id of an earlier answer."
+            "letter from a to v. Sending a create again under the "
+            "requested_event_id of an earlier answer protects against a "
+            "second event only where a successful create has already answered "
+            "event_id_state 'created' in this deployment, which shows that "
+            "the proxy passes ids on to Google. Otherwise look the event up "
+            "in a list or search, and do not send it again."
         ),
     ),
     AfterValidator(_well_formed_event_id),
