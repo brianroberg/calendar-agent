@@ -510,3 +510,22 @@ def test_not_used_is_described_as_about_this_create(subtests):
         meaning = EVENT_ID_STATE_MEANINGS[EventIdState.NOT_USED]
         assert "names no event" not in meaning
         assert "does not say whether" in meaning
+
+
+def test_smaller_statements_say_no_more_than_the_code_does(subtests):
+    """Review of pull request #22, item 12."""
+    readme = README_PATH.read_text()
+    schema = app.openapi()["components"]["schemas"]["EventCreateResponse"]
+    with subtests.test("requested_event_id is named when nothing could be sent"):
+        description = schema["properties"]["requested_event_id"]["description"]
+        assert "The id sent with this create" not in description
+        assert "could not be reached" in description
+    with subtests.test("the 502 row leaves a create's 409 to the 409 row"):
+        row_502 = re.search(r"^\| `502` \| .*$", readme, flags=re.MULTILINE).group(0)
+        assert "`409`" in row_502
+    with subtests.test("api-proxy checks the id from its pull request #41 on: README"):
+        section = " ".join(_readme_create_section().split())
+        assert "which api-proxy enforces too from its pull request #41 on" in section
+    with subtests.test("api-proxy checks the id from its pull request #41 on: CLAUDE.md"):
+        claude_md = " ".join(CLAUDE_MD_PATH.read_text().split())
+        assert "which api-proxy enforces too from its pull request #41 on" in claude_md

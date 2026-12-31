@@ -229,7 +229,8 @@ uv run pytest --cov=calendar_agent  # With coverage
   nothing from the event in it, because Google does not promise to notice a
   reused id). The answer (`EventCreateResponse`) names it as
   `requested_event_id`. `EVENT_ID_RULE` in `calendar_utils.py` is a copy of
-  Google's rule for caller-chosen ids, which api-proxy enforces too (422)
+  Google's rule for caller-chosen ids, which api-proxy enforces too from its
+  pull request #41 on (422; an older one ignores the field)
 - **Sending the id proves nothing.** api-proxy passes it to Google from its
   pull request #41 on; an older one answers 200 and drops it. So
   `event_id_state` (`EventIdState`) is set from evidence: `created` when the

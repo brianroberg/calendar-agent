@@ -499,6 +499,14 @@ class TestAfterNoUsableAnswerTheEventIsReadByItsId:
         (warning,) = data["warnings"]
         assert "read back" in warning
         assert len(proxy.events) == 1
+        # The warning quotes what the answer would otherwise have said, so a
+        # caller can see why this success came by a read (review of pull
+        # request #22, item 12).
+        assert warning == (
+            "The proxy's answer to this create did not confirm it "
+            f"({error_of_an_update(client_no_mocks, proxy)}). The event was read "
+            "back under the id this server chose for it, so it was created."
+        )
 
     @pytest.mark.parametrize("answer", NO_ANSWER)
     def test_not_found_the_answer_is_what_it_was(self, client_no_mocks, proxy, answer):

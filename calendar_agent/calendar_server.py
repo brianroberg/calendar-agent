@@ -828,10 +828,11 @@ class EventCreateResponse(EventDetailResponse):
     requested_event_id: str | None = Field(
         None,
         description=(
-            "The id sent with this create for the new event: the event_id "
-            "query parameter, or one this server chose. It is the event's "
-            "id when event_id_state is 'created'; see that field for the "
-            "other cases."
+            "The id this create asks for the new event to have: the "
+            "event_id query parameter, or one this server chose. It goes to "
+            "the proxy with the create; when the proxy could not be reached, "
+            "it was not sent. It is the event's id when event_id_state is "
+            "'created'; see that field for the other cases."
         ),
     )
     event_id_state: EventIdState | None = Field(
