@@ -548,7 +548,7 @@ class TestSuccessStatusWithAnUnreadableBody:
         assert "before retrying" in data["error"]
         assert len(proxy.sent) == 1
 
-    @pytest.mark.parametrize("status", [201, 202, 204])
+    @pytest.mark.parametrize("status", [201, 202, 203, 204, 206, 299])
     @pytest.mark.parametrize("write", EVENT_WRITES)
     def test_any_other_2xx_is_treated_the_same(self, client_no_mocks, proxy, write, status):
         proxy.write = (status, b"")
@@ -658,6 +658,21 @@ class TestAnswersThisLeavesAlone:
         response = send(client_no_mocks, "DELETE", EVENT_PATH)
         assert response.status_code == 200
         assert response.json()["message"] == "Event deleted successfully"
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("status", [300, 301, 302, 303, 307, 308, 399])
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_a_3xx_is_not_treated_as_the_2xx_case(
+        self, client_no_mocks, proxy, write, status, body
+    ):
+        """The rule stops at 299. A redirect does not say the write was made,
+        and what it is answered with is not changed by this rule (review of
+        pull request #20, item 6)."""
+        proxy.write = (status, body)
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code != 504
+        assert "Outcome unknown" not in (response.json()["error"] or "")
+        assert len(proxy.sent) == 1
 
     @pytest.mark.parametrize("body", UNREADABLE_BODIES)
     @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 500, 502, 503])
