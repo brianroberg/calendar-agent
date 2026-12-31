@@ -592,6 +592,43 @@ class TestSuccessStatusWithAnUnreadableBody:
         assert len(proxy.writes) == 1
 
 
+# The ``error`` for a 2xx that is not a JSON object. It says "may have been":
+# on a delete the same envelope can say the event is still present.
+UNREADABLE_2XX_ERROR = (
+    "Outcome unknown: The proxy answered 200, but the body of its answer could not "
+    "be read as a JSON object; the write may have been applied. Verify by "
+    "re-reading the resource before retrying."
+)
+
+
+class TestUnreadable2xxWording:
+    """The message is as hedged as the other unknown messages (review of pull
+    request #20, item 3)."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write(self, client_no_mocks, proxy, write):
+        proxy.write = (200, b"OK")
+        error = send(client_no_mocks, *EVENT_WRITES[write]).json()["error"]
+        assert error == UNREADABLE_2XX_ERROR
+        assert "probably" not in error
+
+    def test_delete_with_the_event_still_present(self, client_no_mocks, proxy):
+        """``message`` says the event is still there, so ``error`` must not
+        say the delete was probably applied."""
+        proxy.write = (200, b"OK")
+        data = send(client_no_mocks, "DELETE", EVENT_PATH).json()
+        assert "still present" in data["message"]
+        assert data["error"] == UNREADABLE_2XX_ERROR
+        assert "probably" not in data["error"]
+
+    def test_bulk_item(self, client_no_mocks, proxy):
+        proxy.write = (200, b"OK")
+        response = send(
+            client_no_mocks, "POST", "/bulk-actions", {"operations": [BULK_OPS["update"]]}
+        )
+        assert response.json()["results"][0]["error"] == UNREADABLE_2XX_ERROR
+
+
 class TestAnswersThisLeavesAlone:
     """What the unreadable-2xx rule must not catch."""
 

@@ -323,7 +323,7 @@ class CalendarProxyClient:
         if method != "get" and self._is_unreadable_success(method, response):
             raise ProxyOutcomeUnknownError(
                 f"The proxy answered {response.status_code}, but the body of its "
-                "answer could not be read as a JSON object; the write was probably "
+                "answer could not be read as a JSON object; the write may have been "
                 "applied. Verify by re-reading the resource before retrying."
             )
         return response
