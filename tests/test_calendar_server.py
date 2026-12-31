@@ -2673,7 +2673,11 @@ class TestGoogleEventRoundTrip:
         response = client.post("/calendars/primary/events", json=round_trip_body())
         assert response.status_code == 200, response.text
         forwarded = mock_proxy_client.create_event.call_args.kwargs["event_data"]
-        assert not set(forwarded) & set(GOOGLE_READ_ONLY_EVENT_FIELDS)
+        # A create is sent with an id of this server's choosing (issue #18):
+        # the fetched event's own id is dropped with the other read-only keys.
+        assert set(forwarded) & set(GOOGLE_READ_ONLY_EVENT_FIELDS) == {"id"}
+        assert forwarded["id"] != round_trip_body()["id"]
+        assert forwarded["id"] == response.json()["requested_event_id"]
         assert forwarded["summary"] == "Team Standup"
 
     @pytest.mark.parametrize("method", ["put", "patch"])

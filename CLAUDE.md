@@ -163,6 +163,10 @@ uv run pytest --cov=calendar_agent  # With coverage
   if that read fails, `require_own_calendar_for_rsvp` re-raises it as a plain
   `ProxyError` → 502 saying the ownership check could not be performed and
   nothing was sent — not 504 or 404, because no RSVP was attempted
+- `ProxyServerError` is the `ProxyError` raised for a 5xx answer from the
+  proxy. `create_event` reads the event back after one (see "The Event Id
+  of a Create"); the other routes handle it as the `ProxyError` it is (502).
+  A request that could not connect stays a plain `ProxyError`
 - Use `ProxyError` for other proxy errors
 - Use `LLMError` for LLM failures
 - Always return the `{"success": false, "error": "..."}` envelope via
@@ -170,7 +174,8 @@ uv run pytest --cov=calendar_agent  # With coverage
   400 passed through from a proxy 400 (`ProxyRequestError`; e.g. `/respond`
   when the authenticated user is not an attendee) or a local RSVP calendar
   refusal (`RsvpCalendarRefusedError`), 403 forbidden/rejected,
-  404 absent (`ProxyNotFoundError`), 504 outcome unknown, 502 upstream
+  404 absent (`ProxyNotFoundError`), 409 on a create whose id is in use (see
+  "The Event Id of a Create"), 504 outcome unknown, 502 upstream
   proxy/LLM failure (including a proxy 401 or any other proxy 4xx, or a
   delete the proxy claimed but the re-read contradicts), 500 unexpected —
   never 200 for a failure. Caller errors are 422 from request validation,
@@ -216,6 +221,58 @@ uv run pytest --cov=calendar_agent  # With coverage
   guard is honest only while the two are kept in step by hand; changing one
   without the other re-creates issue #4 silently. Refuses `<= 0` (the proxy
   reads that as "wait forever", which nothing can outlive)
+
+### The Event Id of a Create (issue #18)
+
+- `create_event` sends the create with an `id`: the caller's `event_id`
+  query parameter, or `new_event_id()` (a version 4 UUID as hex; random, with
+  nothing from the event in it, because Google does not promise to notice a
+  reused id). The answer (`EventCreateResponse`) names it as
+  `requested_event_id`. `EVENT_ID_RULE` in `calendar_utils.py` is a copy of
+  Google's rule for caller-chosen ids, which api-proxy enforces too from its
+  pull request #41 on (422; an older one ignores the field)
+- **Sending the id proves nothing.** api-proxy passes it to Google from its
+  pull request #41 on; an older one answers 200 and drops it. So
+  `event_id_state` (`EventIdState`) is set from evidence: `created` when the
+  event that came back carries the id, `not_used` when a successful create
+  came back under another id. Do not report `created`, and do not put an
+  event in `event`, on the strength of the id having been sent
+- After a create whose answer was lost or unreadable
+  (`ProxyOutcomeUnknownError`), was a 5xx (`ProxyServerError`) or was a 409
+  (`ProxyRequestError` with that status: the id is in use, possibly by a
+  deleted event), the route reads the event once by the id
+  (`read_event_by_requested_id`). That returns `EXISTS` or `DELETED` when the
+  read shows an event carrying the id with a status Google documents, and
+  `UNCONFIRMED` for everything else (with a sentence saying whether the read
+  answered not found or failed, which only chooses words in a 409 or 504
+  error). `UNCONFIRMED` after a lost answer or a
+  5xx leaves the answer as it was (504 or 502): not finding the event is not
+  evidence that the create failed, because it may still be approved and a
+  proxy that drops ids has the event under another id. Do not turn it into
+  `failed`
+- A live event found under an id chosen in this request is this create's:
+  200, `created`, one entry in `warnings`. Under an id the caller named it
+  may be an earlier send's, so the status stays (409, 504 or 502), the state
+  is `exists` and the event goes in `existing_event`, not in `event`
+- A 409 under an id chosen in this request whose read shows neither the
+  event nor a cancelled one is answered 504 with an `Outcome unknown:`
+  error (review of pull request #22): the id was sent once, so, where the
+  proxy passes ids on, the event this create made very probably holds it
+  (behind a proxy that drops ids nothing is under the id, and an event this
+  create made would be under another; the error text says both), and callers
+  read a 4xx as "not made". Under an id the caller named the same proxy
+  answer stays a 409, whose text says something may hold the id
+- The 409 and that 504 are returned by the route itself; `error_status_code`
+  still maps a proxy 409 on the other writes to 502
+- An `id` in the request body stays in `GOOGLE_READ_ONLY_EVENT_FIELDS` and is
+  dropped: a fetched event posted back as a create must make a new event
+- The answer has no top-level `id` or `event_id`: the workspace's create
+  wrapper prints the answer's own `id` as the event's id when `event` is
+  null
+- `tests/test_create_event_id.py` holds this against a stand-in for both
+  kinds of proxy (`StandInProxy(passes_ids=...)`); its
+  `test_what_every_answer_to_a_create_keeps_to` runs a grid of proxy answers
+  and checks the rules above on each
 
 ### Wrapper Scripts
 

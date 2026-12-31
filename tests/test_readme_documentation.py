@@ -372,3 +372,185 @@ def test_claude_md_tells_maintainers_how_the_token_check_works(subtests):
     for needle in ("calendar_agent/auth.py", "EXEMPT_PATHS", "BearerAuthMiddleware", "issue #15"):
         with subtests.test(needle=needle):
             assert needle in claude_md
+
+
+# ----------------------------------------------------------------------------
+# The event id of a create (issue #18)
+# ----------------------------------------------------------------------------
+
+
+def _readme_create_section() -> str:
+    readme = README_PATH.read_text()
+    start = readme.index("### POST /calendars/{calendar_id}/events\n")
+    return readme[start:readme.index("\n### ", start + 1)]
+
+
+def test_readme_says_what_a_create_reports_about_its_event_id(subtests):
+    """The create section names the query parameter, each added field and
+    every value `event_id_state` can take, and says that the requested id is
+    not proof of anything on its own."""
+    from calendar_agent.calendar_server import EventCreateResponse, EventIdState
+
+    section = _readme_create_section()
+    added = set(EventCreateResponse.model_fields) - {"success", "event", "error", "warnings"}
+    assert added == {"requested_event_id", "event_id_state", "existing_event"}
+    for name in sorted(added | {"event_id"}):
+        with subtests.test(name=name):
+            assert f"`{name}`" in section
+    for state in EventIdState:
+        with subtests.test(state=state.value):
+            assert f'`"{state.value}"`' in section
+    with subtests.test("the older proxy"):
+        assert "drops the id" in section
+    with subtests.test("409"):
+        assert "`409`" in section
+
+
+def test_readme_error_table_has_a_409_row():
+    readme = README_PATH.read_text()
+    assert re.search(r"^\| `409` \| .*create", readme, flags=re.MULTILINE)
+
+
+def test_openapi_describes_every_event_id_state(subtests):
+    """/openapi.json is what a caller reads; the description of
+    `event_id_state` there is built from the same table the code uses."""
+    from calendar_agent.calendar_server import EventIdState
+
+    schema = app.openapi()["components"]["schemas"]["EventCreateResponse"]
+    description = schema["properties"]["event_id_state"]["description"]
+    for state in EventIdState:
+        with subtests.test(state=state.value):
+            assert f"'{state.value}'" in description
+    for name in ("requested_event_id", "existing_event"):
+        with subtests.test(name=name):
+            assert schema["properties"][name].get("description")
+
+
+def test_the_warnings_description_does_not_say_every_route_leaves_it_empty():
+    """A create appends to `warnings` when it reports success on the strength
+    of a read-back, so the description that said nothing appends had to go."""
+    schema = app.openapi()["components"]["schemas"]["EventCreateResponse"]
+    description = schema["properties"]["warnings"]["description"]
+    assert "empty on every route" not in description
+    assert "create" in description
+
+
+def test_claude_md_tells_maintainers_how_event_ids_on_create_work(subtests):
+    claude_md = CLAUDE_MD_PATH.read_text()
+    for needle in (
+        "issue #18",
+        "new_event_id",
+        "requested_event_id",
+        "EventIdState",
+        "read_event_by_requested_id",
+        "ProxyServerError",
+        "tests/test_create_event_id.py",
+    ):
+        with subtests.test(needle=needle):
+            assert needle in claude_md
+
+
+def test_readme_says_when_a_409_to_a_create_is_answered_504(subtests):
+    """Under an id this server chose, a 409 whose read shows neither the
+    event nor a deleted one is answered 504; three places say so."""
+    readme = README_PATH.read_text()
+    row_409 = re.search(r"^\| `409` \| .*$", readme, flags=re.MULTILINE).group(0)
+    row_504 = re.search(r"^\| `504` \| .*$", readme, flags=re.MULTILINE).group(0)
+    with subtests.test("the 409 row"):
+        assert "`504`" in row_409
+    with subtests.test("the 504 row"):
+        assert "`409`" in row_504
+    with subtests.test("the section on the id"):
+        assert "very probably on the calendar under `requested_event_id`" in (
+            " ".join(_readme_create_section().split())
+        )
+
+
+def test_sending_a_create_again_is_advised_only_under_its_condition(subtests):
+    """Sending a create again under the same id protects against a second
+    event only behind a proxy that passes ids on, and a 504 or 502 does not
+    show which proxy answered. The README and the description of event_id
+    state the condition before the advice (review of pull request #22,
+    item 2)."""
+    section = " ".join(_readme_create_section().split())
+    again = section[section.index("**Sending a create again"):]
+    again = again[:again.index("Google's reference")]
+    condition = 'has already answered `"created"`'
+    with subtests.test("README: the condition comes before the parameter"):
+        assert condition in again
+        assert again.index(condition) < again.index("`?event_id=`")
+    with subtests.test("README: otherwise, the 504 row's rule"):
+        assert "do not send it again" in again
+        assert "list or search" in again
+    with subtests.test("README: a failed answer does not show which proxy"):
+        assert "looks the same" in again
+    (parameter,) = [
+        p
+        for p in app.openapi()["paths"]["/calendars/{calendar_id}/events"]["post"]["parameters"]
+        if p["name"] == "event_id"
+    ]
+    with subtests.test("/openapi.json: event_id"):
+        assert "only where a successful create has already answered" in parameter["description"]
+        assert "do not send it again" in parameter["description"]
+
+
+def test_not_used_is_described_as_about_this_create(subtests):
+    """ "not_used" says this create did not take the id. It does not say
+    that nothing is under the id (review of pull request #22, item 3a)."""
+    from calendar_agent.calendar_server import EVENT_ID_STATE_MEANINGS, EventIdState
+
+    section = " ".join(_readme_create_section().split())
+    row = re.search(r'\| `"not_used"` \|[^\n]*', _readme_create_section()).group(0)
+    with subtests.test("README row"):
+        assert "names no event" not in row
+        assert "does not say whether" in row
+    with subtests.test("README section"):
+        assert "names no event" not in section
+    with subtests.test("/openapi.json"):
+        meaning = EVENT_ID_STATE_MEANINGS[EventIdState.NOT_USED]
+        assert "names no event" not in meaning
+        assert "does not say whether" in meaning
+
+
+def test_smaller_statements_say_no_more_than_the_code_does(subtests):
+    """Review of pull request #22, item 12."""
+    readme = README_PATH.read_text()
+    schema = app.openapi()["components"]["schemas"]["EventCreateResponse"]
+    with subtests.test("requested_event_id is named when nothing could be sent"):
+        description = schema["properties"]["requested_event_id"]["description"]
+        assert "The id sent with this create" not in description
+        assert "could not be reached" in description
+    with subtests.test("the 502 row leaves a create's 409 to the 409 row"):
+        row_502 = re.search(r"^\| `502` \| .*$", readme, flags=re.MULTILINE).group(0)
+        assert "`409`" in row_502
+    with subtests.test("api-proxy checks the id from its pull request #41 on: README"):
+        section = " ".join(_readme_create_section().split())
+        assert "which api-proxy enforces too from its pull request #41 on" in section
+    with subtests.test("api-proxy checks the id from its pull request #41 on: CLAUDE.md"):
+        claude_md = " ".join(CLAUDE_MD_PATH.read_text().split())
+        assert "which api-proxy enforces too from its pull request #41 on" in claude_md
+
+
+def test_sending_again_names_the_409_whose_read_shows_no_event(subtests):
+    """A create sent again under the id of an earlier answer can end in a 409
+    with "unconfirmed" when the read fails. The README lists that outcome
+    with the others, and says what to do (second review of pull request #22,
+    item 1)."""
+    section = " ".join(_readme_create_section().split())
+    again = section[section.index("- **Where a successful create has already answered"):]
+    again = again[:again.index("- **Otherwise, do not send it again.**")]
+    with subtests.test("the outcome is listed"):
+        assert '`409` with `"unconfirmed"`' in again
+    with subtests.test("it is not to be read as nothing there"):
+        assert "something may hold the id" in again
+        assert "look the event up" in again
+
+
+def test_claude_md_bounds_the_504_after_a_409_as_the_readme_does():
+    """ "Very probably holds it" is true where the proxy passes ids on
+    (second review of pull request #22, item 2)."""
+    claude_md = " ".join(CLAUDE_MD_PATH.read_text().split())
+    bullet = claude_md[claude_md.index("- A 409 under an id chosen in this request"):]
+    bullet = bullet[:bullet.index("- The 409 and that 504")]
+    assert "where the proxy passes ids on" in bullet
+    assert "behind a proxy that drops ids nothing is under the id" in bullet

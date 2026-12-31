@@ -16,6 +16,7 @@ from .exceptions import (
     ProxyNotFoundError,
     ProxyOutcomeUnknownError,
     ProxyRequestError,
+    ProxyServerError,
     ProxyTimeoutError,
 )
 
@@ -217,7 +218,7 @@ class CalendarProxyClient:
 
         if response.status_code >= 500:
             message = self._parse_error_message(response, "Proxy server error")
-            raise ProxyError(f"Proxy server error: {message}")
+            raise ProxyServerError(f"Proxy server error: {message}")
 
         if response.status_code >= 400:
             # Any other 4xx (404/410 were handled above): keep the proxy's status

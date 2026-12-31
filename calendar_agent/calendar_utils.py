@@ -1,5 +1,7 @@
 """Utility functions for calendar operations."""
 
+import re
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, get_args
 
@@ -380,3 +382,36 @@ def find_free_slots(
                 })
 
     return free_slots
+
+
+# ============================================================================
+# Event ids chosen before a create (issue #18)
+# ============================================================================
+
+
+# Google's rule for an event id the caller of events.insert chooses (the `id`
+# property at
+# https://developers.google.com/workspace/calendar/api/v3/reference/events/insert):
+# base32hex characters, that is the digits and the lowercase letters a to v,
+# and a length of 5 to 1024. api-proxy, from its pull request #41 on, checks
+# an id on a create against the same rule and answers 422 otherwise; an older
+# one ignores the field. Used with fullmatch: `$` also matches before a final
+# newline.
+EVENT_ID_RULE = re.compile(r"[0-9a-v]{5,1024}")
+
+
+def is_well_formed_event_id(value: str) -> bool:
+    """Whether ``value`` may be sent to Google as the id of a new event."""
+    return EVENT_ID_RULE.fullmatch(value) is not None
+
+
+def new_event_id() -> str:
+    """An id for an event that is about to be created.
+
+    Google lets the caller of events.insert choose the id: 5 to 1024
+    characters from 0-9 and a-v. It does not promise to notice a reused id
+    when the event is created, and recommends a UUID. This is a random
+    (version 4) UUID as 32 hexadecimal digits, which are all within that
+    alphabet, and nothing in it comes from the event.
+    """
+    return uuid.uuid4().hex

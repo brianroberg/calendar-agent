@@ -26,11 +26,19 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from . import __version__
 from .auth import BearerAuthMiddleware, declare_bearer_scheme, settings_at_startup
@@ -45,6 +53,8 @@ from .calendar_utils import (
     get_event_time,
     get_time_range_rfc3339,
     is_all_day_event,
+    is_well_formed_event_id,
+    new_event_id,
 )
 from .exceptions import (
     LLMError,
@@ -54,6 +64,7 @@ from .exceptions import (
     ProxyNotFoundError,
     ProxyOutcomeUnknownError,
     ProxyRequestError,
+    ProxyServerError,
     ProxyTimeoutError,
     RsvpCalendarRefusedError,
 )
@@ -327,6 +338,36 @@ def _require_forwardable_payload(event: EventFields, operation: str) -> EventFie
 
 class EventCreateRequest(EventFields):
     """Request body for creating a new event."""
+
+
+def _well_formed_event_id(value: str | None) -> str | None:
+    # Checked with the request, so a malformed id is a 422 before anything is
+    # sent.
+    if value is not None and not is_well_formed_event_id(value):
+        raise ValueError(
+            "an event id must be 5 to 1024 characters, each a digit or a "
+            "lowercase letter from a to v"
+        )
+    return value
+
+
+# The `event_id` query parameter of a create (issue #18).
+CallerEventId = Annotated[
+    str | None,
+    Query(
+        description=(
+            "The id to create the event under, in place of one chosen by "
+            "this server: 5 to 1024 characters, each a digit or a lowercase "
+            "letter from a to v. Sending a create again under the "
+            "requested_event_id of an earlier answer protects against a "
+            "second event only where a successful create has already answered "
+            "event_id_state 'created' in this deployment, which shows that "
+            "the proxy passes ids on to Google. Otherwise look the event up "
+            "in a list or search, and do not send it again."
+        ),
+    ),
+    AfterValidator(_well_formed_event_id),
+]
 
 
 class EventUpdateRequest(EventCreateRequest):
@@ -715,11 +756,97 @@ class EventDetailResponse(BaseModel):
     warnings: list[str] = Field(
         default_factory=list,
         description=(
-            "Caveats about a successful result. Nothing in this service "
-            "appends to it today, so it is empty on every route: POST "
-            ".../respond used to warn when calendar_id was not the literal "
-            "'primary', and now refuses a calendar_id that is not the "
-            "authenticated user's own with 400 instead of completing it."
+            "Caveats about a successful result. A create appends one entry "
+            "when it reports success because the event was read back, not "
+            "because the proxy's answer to the create said so (see "
+            "event_id_state). The get, update, patch and RSVP routes append "
+            "nothing: POST .../respond used to warn when calendar_id was "
+            "not the literal 'primary', and now refuses a calendar_id that "
+            "is not the authenticated user's own with 400 instead of "
+            "completing it."
+        ),
+    )
+
+
+class EventIdState(str, Enum):
+    """What a create's answer shows about the id that was asked for.
+
+    The id is sent to the proxy with the create (issue #18). An api-proxy
+    that does not know about ids on a create drops it and answers 200, so
+    the id proves nothing by having been sent: only an event that carries it
+    does. What each value means is in ``EVENT_ID_STATE_MEANINGS``.
+    """
+    CREATED = "created"
+    NOT_USED = "not_used"
+    EXISTS = "exists"
+    DELETED = "deleted"
+    UNCONFIRMED = "unconfirmed"
+
+
+# Rendered into the description of `event_id_state`, so /openapi.json
+# describes exactly the values the code can give.
+EVENT_ID_STATE_MEANINGS: dict[EventIdState, str] = {
+    EventIdState.CREATED: (
+        "`event` is the new event and carries requested_event_id. The "
+        "proxy's answer to the create showed it; or that answer was lost, "
+        "unreadable, a 5xx or a 409, the id was one this server chose, and "
+        "the event was read back under it (`warnings` then says so)"
+    ),
+    EventIdState.NOT_USED: (
+        "the create succeeded and the event in `event` does not carry "
+        "requested_event_id: this create did not take that id, and the new "
+        "event's id is event.id. It does not say whether another event is "
+        "under requested_event_id. An api-proxy that drops the id of a "
+        "create is answered this way"
+    ),
+    EventIdState.EXISTS: (
+        "the id was named by the caller (event_id), the create was not "
+        "answered with a success, and a read shows an event with that id on "
+        "the calendar; it is in existing_event. This answer does not show "
+        "that this request made it, and behind an api-proxy that drops ids "
+        "an event this request made is under another id"
+    ),
+    EventIdState.DELETED: (
+        "the create was not answered with a success, and a read shows that "
+        "requested_event_id belongs to a deleted event (status 'cancelled'); "
+        "it is in existing_event"
+    ),
+    EventIdState.UNCONFIRMED: (
+        "the create was not answered with a success, and nothing in this "
+        "answer shows an event with requested_event_id. After a 504 or a "
+        "502 that is not a sign that the create failed. A 409 from the "
+        "proxy to a create under an id this server chose is answered 504 "
+        "with this state when a read by the id shows neither the event nor "
+        "a deleted one"
+    ),
+}
+
+
+class EventCreateResponse(EventDetailResponse):
+    """The answer to a create: the event envelope, plus what became of the
+    id this server asked the proxy to give the new event (issue #18)."""
+    requested_event_id: str | None = Field(
+        None,
+        description=(
+            "The id this create asks for the new event to have: the "
+            "event_id query parameter, or one this server chose. It goes to "
+            "the proxy with the create; when the proxy could not be reached, "
+            "it was not sent. It is the event's id when event_id_state is "
+            "'created'; see that field for the other cases."
+        ),
+    )
+    event_id_state: EventIdState | None = Field(
+        None,
+        description="; ".join(
+            f"'{state.value}': {EVENT_ID_STATE_MEANINGS[state]}" for state in EventIdState
+        ),
+    )
+    existing_event: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "The event a read by requested_event_id returned, when "
+            "event_id_state is 'exists' or 'deleted'; null otherwise. It is "
+            "the full Google event, as on GET .../events/{event_id}."
         ),
     )
 
@@ -892,6 +1019,77 @@ async def event_presence(client, calendar_id: str, event_id: str) -> str:
     if status is None:
         return "inconclusive"
     return "gone" if status == "cancelled" else "present"
+
+
+# api-proxy's words, in the message of a 502, for a write it did not send to
+# Google (its upstream.py). The first is what a create gets when the
+# connection to Google could not be made. The second is given today only to
+# a delete or an RSVP, whose lookup before the write failed; a create has no
+# such lookup, so it does not get it. It is kept as a guard, in case a create
+# is given one.
+PROXY_NOT_SENT_PHRASES = ("the request was not sent", "the write was not sent")
+
+
+def proxy_says_not_sent(e: Exception) -> bool:
+    """Whether a 5xx from the proxy says, in those words, that it did not
+    send the request on. A failure that does not carry them is not taken to
+    say so."""
+    return isinstance(e, ProxyServerError) and any(
+        phrase in str(e) for phrase in PROXY_NOT_SENT_PHRASES
+    )
+
+
+def followed_by(error: str, sentence: str) -> str:
+    """``error``, then ``sentence``, with a full stop between them when the
+    error does not end in one (the proxy's 5xx messages do not)."""
+    return f"{error}{' ' if error.endswith(('.', '!', '?')) else '. '}{sentence}"
+
+
+# The statuses Google gives an event that is on the calendar. `cancelled` is a
+# deleted event, which a read by id goes on returning for a while.
+LIVE_EVENT_STATUSES = frozenset({"confirmed", "tentative"})
+
+
+# What an error says about a read by the requested id that showed no event.
+# A read that failed is not worded as one that found nothing (second review
+# of pull request #22, item 1).
+READ_ANSWERED_NOT_FOUND = "The read of the event by that id answered that nothing is under it."
+READ_FAILED = (
+    "The read of the event by that id failed or gave no usable answer, so it "
+    "shows nothing about what is under the id."
+)
+
+
+async def read_event_by_requested_id(
+    client, calendar_id: str, requested_id: str
+) -> tuple[EventIdState, dict[str, Any] | None, str]:
+    """Read the event a create was sent under ``requested_id`` for.
+
+    ``EXISTS`` or ``DELETED``, with the event, only when the read returns an
+    event that carries the id and a status Google documents. Everything else
+    (not found, a failed read, an answer without the id) is ``UNCONFIRMED``:
+    no event with the id was shown. That is not evidence that the create
+    failed. The create may still be waiting for approval, and an api-proxy
+    that drops the id of a create has the event under another id.
+
+    The third value is a sentence for an error text about an ``UNCONFIRMED``
+    read: whether it answered not found, or failed or gave nothing usable.
+    It chooses words only; no status and no field is decided from it.
+    """
+    try:
+        found = await client.get_event(calendar_id, requested_id)
+    except ProxyNotFoundError:
+        return EventIdState.UNCONFIRMED, None, READ_ANSWERED_NOT_FOUND
+    except Exception:
+        return EventIdState.UNCONFIRMED, None, READ_FAILED
+    if not isinstance(found, dict) or found.get("id") != requested_id:
+        return EventIdState.UNCONFIRMED, None, READ_FAILED
+    status = found.get("status")
+    if status == "cancelled":
+        return EventIdState.DELETED, found, READ_FAILED
+    if isinstance(status, str) and status in LIVE_EVENT_STATUSES:
+        return EventIdState.EXISTS, found, READ_FAILED
+    return EventIdState.UNCONFIRMED, None, READ_FAILED
 
 
 async def verified_delete(
@@ -1258,30 +1456,155 @@ async def list_events(
 
 @app.post(
     "/calendars/{calendar_id}/events",
-    response_model=EventDetailResponse,
+    response_model=EventCreateResponse,
     tags=["events"]
 )
 async def create_event(
     calendar_id: str,
     event: EventCreateRequest,
     send_updates: str | None = None,
+    event_id: CallerEventId = None,
 ):
-    """Create a new event in a calendar."""
+    """Create a new event in a calendar.
+
+    The create is sent with an id for the new event: the ``event_id`` query
+    parameter when the caller gives one, otherwise one chosen here
+    (``new_event_id``). The answer names it as ``requested_event_id``
+    (issue #18). An ``id`` in the request body is dropped as before
+    (``GOOGLE_READ_ONLY_EVENT_FIELDS``). Whether the event has the id is
+    read from the event that comes back, not assumed: see ``EventIdState``.
+    """
+    requested_id = event_id if event_id is not None else new_event_id()
+    client = None
     try:
         client = get_calendar_client()
         # Convert Pydantic model to dict, excluding None values
         event_data = event.forwarded_data()
+        event_data["id"] = requested_id
 
         result = await client.create_event(
             calendar_id=calendar_id,
             event_data=event_data,
             send_updates=send_updates,
         )
-        return EventDetailResponse(success=True, event=result)
-    except Exception as e:
-        return error_response(
-            EventDetailResponse(success=False, event=None, error=format_proxy_error(e)), e
+        has_the_id = isinstance(result, dict) and result.get("id") == requested_id
+        return EventCreateResponse(
+            success=True,
+            event=result,
+            requested_event_id=requested_id,
+            event_id_state=EventIdState.CREATED if has_the_id else EventIdState.NOT_USED,
         )
+    except Exception as e:
+        error = format_proxy_error(e)
+        state, found, about_the_read = EventIdState.UNCONFIRMED, None, READ_FAILED
+        # A 409 is Google refusing the create because the id is in use, by an
+        # event that may since have been deleted.
+        id_in_use = isinstance(e, ProxyRequestError) and e.status_code == 409
+        # Otherwise the create was sent and its answer does not say what
+        # became of it: lost or unreadable, or a 5xx, which Google can send
+        # after making the event. Either way one read by the id says more.
+        if client is not None and (
+            id_in_use or isinstance(e, ProxyOutcomeUnknownError | ProxyServerError)
+        ):
+            state, found, about_the_read = await read_event_by_requested_id(
+                client, calendar_id, requested_id
+            )
+        if state is EventIdState.EXISTS and event_id is None:
+            # The id was made here for this create and sent once, so the
+            # event under it is this create's.
+            return EventCreateResponse(
+                success=True,
+                event=found,
+                requested_event_id=requested_id,
+                event_id_state=EventIdState.CREATED,
+                warnings=[
+                    f"The proxy's answer to this create did not confirm it ({error}). "
+                    "The event was read back under the id this server chose for "
+                    "it, so it was created."
+                ],
+            )
+        if id_in_use and event_id is None and state is EventIdState.UNCONFIRMED:
+            # The id was made here for this create and sent once, so a 409
+            # for it is not a refusal like another: where the proxy passes
+            # ids on, the event this create made very probably holds the id,
+            # and the read did not show it (or a deleted one). Callers read
+            # a 4xx as "not made", so this is answered as an unknown create
+            # is. Behind a proxy that drops ids nothing is under the id, and
+            # the text says that too.
+            return JSONResponse(
+                status_code=504,
+                content=EventCreateResponse(
+                    success=False,
+                    event=None,
+                    error=(
+                        f"Outcome unknown: the proxy answered 409 to this create ({e}). "
+                        "The id was chosen by this server for this request and sent "
+                        "once. Where the proxy passes ids on to Google, a 409 is how "
+                        "an id already in use is refused, so an event made by this "
+                        "request very probably exists under requested_event_id. "
+                        "Behind a proxy that drops ids nothing is under that id, and "
+                        "an event made by this request would be under another. "
+                        f"{about_the_read} Look the event up, by that id and in a "
+                        "list or search, before creating it again."
+                    ),
+                    requested_event_id=requested_id,
+                    event_id_state=state,
+                ).model_dump(),
+            )
+        if id_in_use:
+            # The proxy's words and what the read showed. That the id is in
+            # use is not stated as a fact: a proxy that drops ids never
+            # showed Google the id. When the read showed no event, the error
+            # still says what a 409 to a create with an id usually is, so
+            # that it is not read as "nothing is there": a create sent again
+            # under the id of an earlier answer ends here when the read fails.
+            error = f"The proxy answered 409 to this create ({e}). " + {
+                EventIdState.EXISTS: (
+                    "An event is on the calendar under the requested id and is "
+                    "shown in existing_event."
+                ),
+                EventIdState.DELETED: (
+                    "The requested id belongs to a deleted event, shown in "
+                    "existing_event."
+                ),
+                EventIdState.UNCONFIRMED: (
+                    "For a create that carries an id, a 409 is how an id already "
+                    "in use is refused, so something may hold the requested id. "
+                    f"{about_the_read} Look the event up, by that id and in a "
+                    "list or search, before creating it again."
+                ),
+            }[state]
+        elif state is EventIdState.EXISTS:
+            # Under an id the caller named. What is established is that an
+            # event is under the id. Behind a proxy that drops ids it is an
+            # older event, and one this request made is under another id.
+            error = followed_by(
+                error,
+                "An event is on the calendar under the requested id and is "
+                "shown in existing_event. "
+                + (
+                    "The proxy says this request was not sent, so this request "
+                    "did not make it."
+                    if proxy_says_not_sent(e)
+                    else "This answer does not show that this request made it, "
+                    "and an event this request made may be under another id."
+                ),
+            )
+        elif state is EventIdState.DELETED:
+            error = followed_by(
+                error, "The requested id belongs to a deleted event, shown in existing_event."
+            )
+        body = EventCreateResponse(
+            success=False,
+            event=None,
+            error=error,
+            requested_event_id=requested_id,
+            event_id_state=state,
+            existing_event=found,
+        )
+        if id_in_use:
+            return JSONResponse(status_code=409, content=body.model_dump())
+        return error_response(body, e)
 
 
 @app.get(
