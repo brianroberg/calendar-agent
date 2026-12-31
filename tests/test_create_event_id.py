@@ -446,6 +446,10 @@ UNREADABLE_READS = [
     pytest.param((200, None), id="json-null"),
     pytest.param((200, {"id": "someoneelse01", "status": "confirmed"}), id="another-id"),
     pytest.param((200, {"status": "confirmed"}), id="no-id"),
+    # A deleted event that is not the one asked for says nothing about the
+    # id either (review of pull request #22, item 8).
+    pytest.param((200, {"id": "someoneelse01", "status": "cancelled"}), id="deleted-another-id"),
+    pytest.param((200, {"status": "cancelled"}), id="deleted-no-id"),
     pytest.param((200, {"id": "0a1v9"}), id="no-status"),
     pytest.param((200, {"id": "0a1v9", "status": None}), id="null-status"),
     pytest.param((200, {"id": "0a1v9", "status": 7}), id="status-not-text"),
