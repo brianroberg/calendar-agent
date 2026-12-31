@@ -14,8 +14,10 @@ These tests run the real routes and the real proxy client; the HTTP transport
 to the proxy is replaced by a handler that records what was sent, or, in
 ``TestRealSocket`` and ``TestRealSocketUnreadableAnswer``, the proxy is a
 loopback server that takes the request and hangs up or answers unreadably.
+``TestTwoWritesOpenAtOnceOnOneClient`` calls the proxy client itself.
 """
 
+import asyncio
 import contextlib
 import functools
 import json
@@ -26,6 +28,7 @@ import httpx
 import pytest
 
 from calendar_agent import calendar_server
+from calendar_agent.exceptions import ProxyForbiddenError, ProxyOutcomeUnknownError
 from calendar_agent.proxy_client import CalendarProxyClient
 from tests.factories import AUTH_USER_EMAIL
 
@@ -943,3 +946,57 @@ class TestRealSocketUndecodableErrorAnswer:
         assert response.status_code == 502
         assert response.json()["error"].startswith("Proxy error: Proxy connection failed")
         assert [command for command, _ in undecodable_proxy.received] == ["GET"]
+
+
+class _HeldUndecodableBody(httpx.AsyncByteStream):
+    """A body that cannot be decoded and does not arrive until two such bodies
+    are being read. httpx runs the response hooks before it reads a body, so by
+    then the status of both answers has been noted."""
+
+    def __init__(self, being_read: list[int], both: asyncio.Event):
+        self.being_read = being_read
+        self.both = both
+
+    async def __aiter__(self):
+        self.being_read.append(1)
+        if len(self.being_read) == 2:
+            self.both.set()
+        await self.both.wait()
+        yield b"this is not gzip"
+
+
+class TestTwoWritesOpenAtOnceOnOneClient:
+    """The service uses one CalendarProxyClient for every request
+    (get_calendar_client), so the status noted for one answer must not be read
+    for another (second review of pull request #20, item 4)."""
+
+    async def test_each_undecodable_answer_keeps_its_own_status(self, monkeypatch):
+        statuses = {"POST": 200, "PATCH": 403}
+        being_read: list[int] = []
+        both = asyncio.Event()
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                statuses[request.method],
+                headers={"Content-Encoding": "gzip"},
+                stream=_HeldUndecodableBody(being_read, both),
+            )
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(answer)),
+        )
+        client = CalendarProxyClient(proxy_url="http://proxy.invalid", api_key="k")
+        created, patched = await asyncio.wait_for(
+            asyncio.gather(
+                client.create_event("primary", EVENT_BODY),
+                client.patch_event("primary", "e1", {"summary": "Renamed"}),
+                return_exceptions=True,
+            ),
+            timeout=10,
+        )
+        # Answered 200: the write may have been made.
+        assert type(created) is ProxyOutcomeUnknownError
+        # Answered 403: refused.
+        assert type(patched) is ProxyForbiddenError
