@@ -389,12 +389,13 @@ def find_free_slots(
 # ============================================================================
 
 
-# Google's rule for an event id the caller of events.insert chooses: "characters
-# allowed in the ID are those used in base32hex encoding, i.e. lowercase
-# letters a-v and digits 0-9" and "the length of the ID must be between 5 and
-# 1024 characters". api-proxy checks an id on a create against the same rule
-# and answers 422 otherwise. Used with fullmatch: `$` also matches before a
-# final newline.
+# Google's rule for an event id the caller of events.insert chooses (the `id`
+# property at
+# https://developers.google.com/workspace/calendar/api/v3/reference/events/insert):
+# base32hex characters, that is the digits and the lowercase letters a to v,
+# and a length of 5 to 1024. api-proxy checks an id on a create against the
+# same rule and answers 422 otherwise. Used with fullmatch: `$` also matches
+# before a final newline.
 EVENT_ID_RULE = re.compile(r"[0-9a-v]{5,1024}")
 
 

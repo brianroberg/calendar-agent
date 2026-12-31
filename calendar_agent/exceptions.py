@@ -48,11 +48,11 @@ class ProxyRequestError(ProxyError):
 class ProxyServerError(ProxyError):
     """Raised when the proxy answers with a 5xx status.
 
-    Handled as a plain ``ProxyError`` (an upstream failure, 502) everywhere
-    but one place: after a create, where Google can have made the event
-    before it failed, the event is read back by the id the create was sent
-    under (issue #18). A request that could not be connected, and any other
-    transport failure, stays a plain ``ProxyError``."""
+    The create route reads the event back after one, by the id the create
+    was sent under, because Google can make the event and then fail
+    (issue #18). The other routes handle it as the ``ProxyError`` it is (an
+    upstream failure, 502). A request that could not be connected stays a
+    plain ``ProxyError``."""
 
     pass
 

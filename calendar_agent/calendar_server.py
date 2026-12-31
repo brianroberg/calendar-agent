@@ -342,7 +342,7 @@ class EventCreateRequest(EventFields):
 
 def _well_formed_event_id(value: str | None) -> str | None:
     # Checked with the request, so a malformed id is a 422 before anything is
-    # sent. The words are fixed and do not repeat the value.
+    # sent.
     if value is not None and not is_well_formed_event_id(value):
         raise ValueError(
             "an event id must be 5 to 1024 characters, each a digit or a "
