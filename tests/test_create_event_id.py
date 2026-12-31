@@ -793,3 +793,134 @@ class TestAnIdAlreadyInUse:
             "Proxy rejected the request (409): The requested identifier already exists."
         )
         assert proxy.methods == [method]
+
+
+# ----------------------------------------------------------------------------
+# Rules every answer keeps to, over a grid of what the proxy can do
+# ----------------------------------------------------------------------------
+
+GRID_CREATE_ANSWERS = [
+    None,
+    httpx.ReadError,
+    httpx.ReadTimeout,
+    httpx.DecodingError,
+    httpx.ConnectError,
+    (502, OUTCOME_UNKNOWN),
+    (200, b"OK"),
+    (500, GOOGLE_FAILED),
+    (503, GOOGLE_FAILED),
+    (502, {"error": "backend_error", "message": "the request was not sent"}),
+    (409, ID_IN_USE),
+    (403, REJECTED),
+    (400, {"error": "proxy_error", "message": "Invalid calendarId"}),
+    (404, NOT_FOUND),
+    (300, []),
+    (200, {"status": "confirmed", "summary": "no id"}),
+]
+GRID_READ_ANSWERS = [
+    None,
+    (404, NOT_FOUND),
+    httpx.ReadTimeout,
+    (500, GOOGLE_FAILED),
+    (200, {"id": "someoneelse01", "status": "confirmed"}),
+    (200, {"id": "0a1v9"}),
+]
+GRID_EVENTS_BEFORE = {
+    "none": {},
+    "live": {"0a1v9": {"id": "0a1v9", "status": "confirmed", "summary": "Earlier"}},
+    "deleted": {"0a1v9": {"id": "0a1v9", "status": "cancelled", "summary": "Earlier"}},
+}
+
+
+def test_what_every_answer_to_a_create_keeps_to(client_no_mocks, monkeypatch, subtests):
+    grid = itertools.product(
+        [True, False],  # the proxy passes ids on, or drops them
+        [True, False],  # the caller named the id, or this server chose it
+        [True, False],  # the create is carried out, or not
+        GRID_CREATE_ANSWERS,
+        GRID_READ_ANSWERS,
+        GRID_EVENTS_BEFORE,
+    )
+    cases = 0
+    for passes_ids, named, applies, create_answer, read_answer, before in grid:
+        if before != "none" and not named:
+            continue  # an id chosen here is new: nothing is under it yet
+        cases += 1
+        proxy = install(monkeypatch, StandInProxy(passes_ids=passes_ids))
+        proxy.events = dict(GRID_EVENTS_BEFORE[before])
+        proxy.create_applies = applies
+        proxy.create_answer = create_answer
+        proxy.read_answer = read_answer
+        if create_answer is None and not applies:
+            proxy.create_answer = (403, REJECTED)  # the stand-in has to answer something
+        with subtests.test(
+            passes_ids=passes_ids, named=named, applies=applies,
+            create=str(create_answer), read=str(read_answer), before=before,
+        ):
+            response = create(client_no_mocks, **({"event_id": "0a1v9"} if named else {}))
+            data = response.json()
+            state = data["event_id_state"]
+            requested = data["requested_event_id"]
+
+            assert set(data) == CREATE_KEYS
+            # The create is sent once, under the id the answer names.
+            assert proxy.sent_ids == [requested]
+            assert proxy.methods.count("GET") <= 1
+            # 200, success and the two states of a made event go together.
+            assert (response.status_code == 200) == data["success"]
+            assert data["success"] == (state in ("created", "not_used"))
+            if not data["success"]:
+                assert data["event"] is None
+                assert data["error"]
+            # "created" is only said of an event that carries the id and is
+            # on the stand-in's calendar, not deleted.
+            if state == "created":
+                assert data["event"]["id"] == requested
+                assert proxy.events[requested] == data["event"]
+                assert data["event"]["status"] != "cancelled"
+            # "not_used" is said of an event that does not carry the id.
+            if state == "not_used":
+                assert not (isinstance(data["event"], dict) and data["event"].get("id") == requested)
+            # An event is shown beside a failure only when a read returned it
+            # under the id, and "exists" only for an id the caller named.
+            if state in ("exists", "deleted"):
+                assert response.status_code in (409, 502, 504)
+                assert data["existing_event"] == proxy.events[requested]
+                assert (data["existing_event"]["status"] == "cancelled") == (state == "deleted")
+            else:
+                assert data["existing_event"] is None
+            if state == "exists":
+                assert named
+            # Under an id the caller named, "created" is only said when the
+            # proxy's own answer to the create showed the event. A success
+            # established by reading the event back carries a warning, and is
+            # given only for an id chosen here.
+            if named and state == "created":
+                assert create_answer is None
+            if data["warnings"]:
+                assert state == "created" and not named and create_answer is not None
+            elif state == "created":
+                assert create_answer is None
+            # Against a proxy that drops the id, with nothing under the id
+            # beforehand, no answer says the id names an event.
+            if not passes_ids and before == "none":
+                assert state in ("not_used", "unconfirmed")
+                assert not (isinstance(data["event"], dict) and data["event"].get("id") == requested)
+            # A 409 is given only when the proxy's answer to the create was one.
+            if response.status_code == 409:
+                assert create_answer == (409, ID_IN_USE) or (
+                    create_answer is None and passes_ids and before != "none"
+                )
+    assert cases == 2 * 16 * 6 * (2 * 3 + 2 * 1)
+
+
+def test_an_internal_error_names_the_id_too(client_no_mocks, proxy):
+    """A 3xx with a body that is not an object is a 500 here, as before; the
+    id that was sent is still in the answer, and no read follows."""
+    proxy.create_answer = (300, [])
+    response = create(client_no_mocks)
+    assert response.status_code == 500
+    data = response.json()
+    assert data["requested_event_id"] == proxy.sent_ids[0]
+    assert data["event_id_state"] == "unconfirmed"
+    assert proxy.methods == ["POST"]

@@ -752,11 +752,14 @@ class EventDetailResponse(BaseModel):
     warnings: list[str] = Field(
         default_factory=list,
         description=(
-            "Caveats about a successful result. Nothing in this service "
-            "appends to it today, so it is empty on every route: POST "
-            ".../respond used to warn when calendar_id was not the literal "
-            "'primary', and now refuses a calendar_id that is not the "
-            "authenticated user's own with 400 instead of completing it."
+            "Caveats about a successful result. A create appends one entry "
+            "when it reports success because the event was read back, not "
+            "because the proxy's answer to the create said so (see "
+            "event_id_state). The get, update, patch and RSVP routes append "
+            "nothing: POST .../respond used to warn when calendar_id was "
+            "not the literal 'primary', and now refuses a calendar_id that "
+            "is not the authenticated user's own with 400 instead of "
+            "completing it."
         ),
     )
 
@@ -767,7 +770,7 @@ class EventIdState(str, Enum):
     The id is sent to the proxy with the create (issue #18). An api-proxy
     that does not know about ids on a create drops it and answers 200, so
     the id proves nothing by having been sent: only an event that carries it
-    does.
+    does. What each value means is in ``EVENT_ID_STATE_MEANINGS``.
     """
     CREATED = "created"
     NOT_USED = "not_used"
@@ -776,29 +779,65 @@ class EventIdState(str, Enum):
     UNCONFIRMED = "unconfirmed"
 
 
+# Rendered into the description of `event_id_state`, so /openapi.json
+# describes exactly the values the code can give.
+EVENT_ID_STATE_MEANINGS: dict[EventIdState, str] = {
+    EventIdState.CREATED: (
+        "`event` is the new event and carries requested_event_id. The "
+        "proxy's answer to the create showed it; or that answer was lost, "
+        "unreadable, a 5xx or a 409, the id was one this server chose, and "
+        "the event was read back under it (`warnings` then says so)"
+    ),
+    EventIdState.NOT_USED: (
+        "the create succeeded and the event in `event` does not carry "
+        "requested_event_id, so that id names no event: use event.id. An "
+        "api-proxy that drops the id of a create is answered this way"
+    ),
+    EventIdState.EXISTS: (
+        "the id was named by the caller (event_id), the create was not "
+        "answered with a success, and a read shows an event with that id on "
+        "the calendar; it is in existing_event. This answer does not show "
+        "that this request made it"
+    ),
+    EventIdState.DELETED: (
+        "the create was not answered with a success, and a read shows that "
+        "requested_event_id belongs to a deleted event (status 'cancelled'); "
+        "it is in existing_event"
+    ),
+    EventIdState.UNCONFIRMED: (
+        "the create was not answered with a success, and nothing in this "
+        "answer shows an event with requested_event_id. After a 504 or a "
+        "502 that is not a sign that the create failed"
+    ),
+}
+
+
 class EventCreateResponse(EventDetailResponse):
     """The answer to a create: the event envelope, plus what became of the
     id this server asked the proxy to give the new event (issue #18)."""
     requested_event_id: str | None = Field(
         None,
         description=(
-            "The id sent with this create for the new event. It is the "
-            "event's id only when event_id_state says so; read it together "
-            "with that field, never on its own."
+            "The id sent with this create for the new event: the event_id "
+            "query parameter, or one this server chose. It is the event's "
+            "id when event_id_state is 'created'; see that field for the "
+            "other cases."
         ),
     )
     event_id_state: EventIdState | None = Field(
         None,
-        description=(
-            "'created': the event in `event` carries requested_event_id. "
-            "'not_used': the create succeeded and the event in `event` does "
-            "not carry requested_event_id, so that id names nothing (an "
-            "api-proxy that drops the id of a create answers this way); use "
-            "event.id. 'unconfirmed': nothing in this answer shows an event "
-            "with requested_event_id."
+        description="; ".join(
+            f"'{state.value}': {EVENT_ID_STATE_MEANINGS[state]}" for state in EventIdState
         ),
     )
-    existing_event: dict[str, Any] | None = None
+    existing_event: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "The event a read by requested_event_id returned, when "
+            "event_id_state is 'exists' or 'deleted'; null otherwise. It is "
+            "the full Google event, as on GET .../events/{event_id}."
+        ),
+    )
 
 
 class OperationOutcome(str, Enum):

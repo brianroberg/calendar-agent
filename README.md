@@ -253,9 +253,10 @@ Every endpoint returns a body with a `success` field, and on failure an
 | `401` | The request did not carry a valid bearer token (see [Authentication](#authentication)). The check comes before routing and validation, so nothing was validated or sent upstream. The response has a `WWW-Authenticate: Bearer` header and the plain `success: false` / `error` envelope, with no `outcome` |
 | `403` | The proxy blocked the operation by policy, or the human operator rejected it (mutations block in the proxy until an operator approves them) |
 | `404` | The calendar or event does not exist (the proxy's message is in `error`). When verifying a deletion this is the *expected* answer: the event is gone |
+| `409` | On a create: the proxy answered `409`, which is how Google refuses a create whose event id is already in use on that calendar. The event is read by that id before this answer is given, and `event_id_state` says what the read showed: an event that is there, a deleted one, or nothing readable (see [the id of the new event](#the-id-of-the-new-event)). A create sent under an id this server chose itself is answered `200` when that read returns the event. A `409` from the proxy to an update, a patch or an RSVP is a `502` |
 | `422` | Request validation failed: an unknown field or query key, a missing required field, or a bad value — nothing was sent upstream. Same `success: false` / `error` envelope as every other failure, plus FastAPI's `detail` list (see below). A `PUT`/`PATCH` body that would forward nothing (`{}`, all-null values, or only read-only keys) is rejected this way too, and a bulk `update`/`patch` with a missing or empty `updates` payload rejects the **whole batch**, before any operation runs |
-| `502` | The proxy or LLM backend failed; the proxy answered 401 (this service's own key was rejected) or a 4xx other than 400/403/404 (its message is in `error`); or, on a delete, the proxy claimed success for an event that is still present on re-read. A `5xx` from Google itself, passed on by the proxy, lands here too: Google can have created an event before it failed, so after a `502` on a create look for the event before sending it again |
-| `504` | **The outcome is unknown**: no response before this server's timeout, or the proxy answered a write with `502` and `error: "backend_outcome_unknown"` (the write may have reached Google, but no complete answer came back), or the connection to the proxy broke after a write may have been sent, or the proxy's answer to a write arrived and could not be read (it could not be decoded, unless its status was a `4xx`, or a `5xx` other than `502`, which is then answered as that status is with any other body, while an undecodable `502` is unknown because the body is what tells the two kinds of `502` apart; or it was a `2xx` whose body is not a JSON object, other than a `204` to a delete, which has no body and is read as a claim of success; a `2xx` is the proxy saying the write was made); for a delete, also that the re-read still shows the event or itself failed. On create, update, patch and RSVP the `error` starts `Outcome unknown:`; for a delete or a bulk request go by `outcome`, because `error` can start differently there. A timed-out mutation may still complete if approved later; one whose answer was lost or could not be read may already have been applied. Verify by re-reading the resource (after a create, look for the event in a list or search); never issue a compensating mutation on the strength of a `504` |
+| `502` | The proxy or LLM backend failed; the proxy answered 401 (this service's own key was rejected) or a 4xx other than 400/403/404 (its message is in `error`); or, on a delete, the proxy claimed success for an event that is still present on re-read. A `5xx` from Google itself, passed on by the proxy, lands here too. Google can have created an event before it failed, so after a `5xx` answer to a create this server reads the event back by the id the create was sent under, and answers `200` when the id was its own choice and the read returns the event. A `502` on a create therefore still does not show that no event was made: see [the id of the new event](#the-id-of-the-new-event) before sending it again |
+| `504` | **The outcome is unknown**: no response before this server's timeout, or the proxy answered a write with `502` and `error: "backend_outcome_unknown"` (the write may have reached Google, but no complete answer came back), or the connection to the proxy broke after a write may have been sent, or the proxy's answer to a write arrived and could not be read (it could not be decoded, unless its status was a `4xx`, or a `5xx` other than `502`, which is then answered as that status is with any other body, while an undecodable `502` is unknown because the body is what tells the two kinds of `502` apart; or it was a `2xx` whose body is not a JSON object, other than a `204` to a delete, which has no body and is read as a claim of success; a `2xx` is the proxy saying the write was made); for a delete, also that the re-read still shows the event or itself failed. On create, update, patch and RSVP the `error` starts `Outcome unknown:`; for a delete or a bulk request go by `outcome`, because `error` can start differently there. A timed-out mutation may still complete if approved later; one whose answer was lost or could not be read may already have been applied. Verify by re-reading the resource; never issue a compensating mutation on the strength of a `504`. After a create this server has already read the event back once by the id the create was sent under: the answer's `event_id_state` says what that showed, and [the id of the new event](#the-id-of-the-new-event) says what to do next (when it is `"unconfirmed"`, look for the event in a list or search as well) |
 
 Mutation envelopes (`DELETE …/events/{id}` and each `/bulk-actions` result)
 also carry an `outcome` of `succeeded` / `failed` / `unknown` (bulk only:
@@ -546,7 +547,9 @@ which are stripped):
 | `visibility` | `"default"`, `"public"` or `"private"` |
 | `guestsCanInviteOthers`, `guestsCanModify`, `guestsCanSeeOtherGuests` | bool |
 
-Query parameter: `send_updates` (`all`, `externalOnly`, `none`).
+Query parameters: `send_updates` (`all`, `externalOnly`, `none`), and
+`event_id`, the id to create the event under (see
+[the id of the new event](#the-id-of-the-new-event) below).
 
 ```bash
 curl -X POST http://localhost:8082/calendars/primary/events \
@@ -570,13 +573,84 @@ Response:
 {
   "success": true,
   "event": {
-    "id": "newEvent123",
+    "id": "3f2b8c1e9a7d4f60b5c2e8a1d4f7096b",
     "summary": "Project Review",
     "status": "confirmed"
   },
-  "error": null
+  "error": null,
+  "warnings": [],
+  "requested_event_id": "3f2b8c1e9a7d4f60b5c2e8a1d4f7096b",
+  "event_id_state": "created",
+  "existing_event": null
 }
 ```
+
+#### The id of the new event
+
+([issue #18](https://github.com/brianroberg/calendar-agent/issues/18))
+
+A create is sent to the proxy with an id for the new event: a random one
+this server makes for the request (a version 4 UUID as 32 hexadecimal
+digits), or the one given in the `event_id` query parameter. The answer names
+it in `requested_event_id`. The purpose is that a create whose answer was
+lost can be looked up by that id, and can be sent again under the same id
+without making a second event.
+
+**`requested_event_id` is not, on its own, the id of an event.** api-proxy
+passes the id on to Google from its pull request #41 on. An api-proxy older
+than that answers `200` and drops the id, Google chooses another, and the
+one sign is that the event comes back under a different id. So the answer
+also carries `event_id_state`, which says what this answer shows about the
+id:
+
+| `event_id_state` | Status | What the answer shows |
+|------------------|--------|-----------------------|
+| `"created"` | `200` | `event` is the new event and its `id` is `requested_event_id`. Either the proxy's answer to the create showed that, or that answer was lost, unreadable, a `5xx` or a `409`, the id was one this server chose, and a read by the id returned the event with status `confirmed` or `tentative`. In the second case `warnings` has one entry saying so |
+| `"not_used"` | `200` | The create succeeded and `event` came back under another id, or without one. `requested_event_id` names no event: use `event.id`. A proxy that drops the id is answered this way on each successful create, and sending a create again with `event_id` gives no protection against a second event there |
+| `"exists"` | `409`, `504` or `502` | Given when the id came from `event_id`. The create was not answered with a success, and a read by the id returned an event with status `confirmed` or `tentative`, which is in `existing_event`. `success` is `false` and `event` is `null`, because the answer does not show that this request made that event: after a `409` Google refused this request because the id was in use; after a `504` or `502` it can be this request's event or an earlier one's |
+| `"deleted"` | `409`, `504` or `502` | The create was not answered with a success, and a read by the id returned an event with status `cancelled`: the id belongs to a deleted event, shown in `existing_event`. To create the event after a `409`, send it again without `event_id` |
+| `"unconfirmed"` | any status but `200` | The create was not answered with a success, and nothing in the answer shows an event with the id. Either no read was made (the proxy refused the create: `400`, `403`, `404`, a `502` for another `4xx`; or it could not be reached), or the read after a lost answer, a `5xx` or a `409` did not return an event carrying the id and one of the three statuses above |
+
+**`"unconfirmed"` after a `504`, or after a `502` for a `5xx`, is not a sign
+that the create failed.** The create may still be waiting for the
+operator's approval, and behind a proxy that drops the id the event, if it
+was made, is under an id Google chose. Those answers are, apart from the
+three added fields, what they were before this server sent ids.
+
+**Sending a create again.** After a `504` or a `502` on a create, the same
+request can be sent with `?event_id=` set to that answer's
+`requested_event_id`:
+
+- With a proxy that passes ids on, Google refuses the second create if the
+  first one made the event. The answer is `409` with `"exists"` and the
+  event in `existing_event` (or `"deleted"`, if the event has been deleted
+  since). If the first one made nothing, the event is created now, under
+  that id: `200`, `"created"`.
+- With a proxy that drops ids, the second create makes a second event if the
+  first one landed, as a repeated create did before ids were sent. Its
+  answer is `200` with `"not_used"`.
+
+Which proxy is in use shows in the answer to any successful create:
+`"created"` or `"not_used"`. Google's reference for `events.insert` says
+that a reused id is not certain to be caught when the event is created, so
+the `409` is strong protection against a second event and not a guarantee.
+
+`event_id` must follow Google's rule for an id the caller chooses, which
+api-proxy also enforces: 5 to 1024 characters, each a digit or a lowercase
+letter from `a` to `v`. An `event_id` that does not follow it is a `422`,
+and nothing is sent. An
+`id` in the request body is not that parameter: it is dropped with the
+other read-only keys (see *Round-tripping a fetched event*), so a fetched
+event posted back as a create makes a new event under a new id.
+
+Google documents that a read by id goes on returning a deleted event, with
+status `cancelled`, for some time. `GET /calendars/{calendar_id}/events/{event_id}`
+passes such an event on as it is, so a caller that looks an id up itself
+reads the event's `status` before treating the event as present.
+
+The read after a create with no usable answer is one request with the
+ordinary read timeout, made after the create's own wait. The create itself
+is sent once.
 
 ### GET /calendars/{calendar_id}/events/{event_id}
 
@@ -1290,6 +1364,7 @@ calendar-agent/
 │   ├── test_auth_routes.py   # The check on the real app: route walk, modes, logging
 │   ├── test_auth_startup.py  # Start-up hook, and the real server on a loopback port
 │   ├── test_calendar_server.py
+│   ├── test_create_event_id.py   # The id a create is sent under, against both kinds of proxy
 │   ├── test_delete_event_script.py  # End-to-end tests for the delete wrapper
 │   ├── test_proxy_contract.py    # Client routes vs. the api-proxy spec snapshot
 │   └── test_readme_documentation.py

@@ -372,3 +372,79 @@ def test_claude_md_tells_maintainers_how_the_token_check_works(subtests):
     for needle in ("calendar_agent/auth.py", "EXEMPT_PATHS", "BearerAuthMiddleware", "issue #15"):
         with subtests.test(needle=needle):
             assert needle in claude_md
+
+
+# ----------------------------------------------------------------------------
+# The event id of a create (issue #18)
+# ----------------------------------------------------------------------------
+
+
+def _readme_create_section() -> str:
+    readme = README_PATH.read_text()
+    start = readme.index("### POST /calendars/{calendar_id}/events\n")
+    return readme[start:readme.index("\n### ", start + 1)]
+
+
+def test_readme_says_what_a_create_reports_about_its_event_id(subtests):
+    """The create section names the query parameter, each added field and
+    every value `event_id_state` can take, and says that the requested id is
+    not proof of anything on its own."""
+    from calendar_agent.calendar_server import EventCreateResponse, EventIdState
+
+    section = _readme_create_section()
+    added = set(EventCreateResponse.model_fields) - {"success", "event", "error", "warnings"}
+    assert added == {"requested_event_id", "event_id_state", "existing_event"}
+    for name in sorted(added | {"event_id"}):
+        with subtests.test(name=name):
+            assert f"`{name}`" in section
+    for state in EventIdState:
+        with subtests.test(state=state.value):
+            assert f'`"{state.value}"`' in section
+    with subtests.test("the older proxy"):
+        assert "drops the id" in section
+    with subtests.test("409"):
+        assert "`409`" in section
+
+
+def test_readme_error_table_has_a_409_row():
+    readme = README_PATH.read_text()
+    assert re.search(r"^\| `409` \| .*create", readme, flags=re.MULTILINE)
+
+
+def test_openapi_describes_every_event_id_state(subtests):
+    """/openapi.json is what a caller reads; the description of
+    `event_id_state` there is built from the same table the code uses."""
+    from calendar_agent.calendar_server import EventIdState
+
+    schema = app.openapi()["components"]["schemas"]["EventCreateResponse"]
+    description = schema["properties"]["event_id_state"]["description"]
+    for state in EventIdState:
+        with subtests.test(state=state.value):
+            assert f"'{state.value}'" in description
+    for name in ("requested_event_id", "existing_event"):
+        with subtests.test(name=name):
+            assert schema["properties"][name].get("description")
+
+
+def test_the_warnings_description_does_not_say_every_route_leaves_it_empty():
+    """A create appends to `warnings` when it reports success on the strength
+    of a read-back, so the description that said nothing appends had to go."""
+    schema = app.openapi()["components"]["schemas"]["EventCreateResponse"]
+    description = schema["properties"]["warnings"]["description"]
+    assert "empty on every route" not in description
+    assert "create" in description
+
+
+def test_claude_md_tells_maintainers_how_event_ids_on_create_work(subtests):
+    claude_md = CLAUDE_MD_PATH.read_text()
+    for needle in (
+        "issue #18",
+        "new_event_id",
+        "requested_event_id",
+        "EventIdState",
+        "read_event_by_requested_id",
+        "ProxyServerError",
+        "tests/test_create_event_id.py",
+    ):
+        with subtests.test(needle=needle):
+            assert needle in claude_md
