@@ -193,8 +193,9 @@ uv run pytest --cov=calendar_agent  # With coverage
 - **Deletes are verified server-side** (`verified_delete`): the proxy's
   answer is a claim; the re-read (`event_presence`: gone / present /
   inconclusive) decides. 200 only after the event is observed gone; a
-  success claim with the event still present is 502/`failed`; a timeout or a
-  lost answer (`ProxyOutcomeUnknownError`) with it still present is 504/`unknown`; an
+  success claim with the event still present is 502/`failed`; a timeout, a
+  lost answer or an answer that could not be read (`ProxyOutcomeUnknownError`)
+  with it still present is 504/`unknown`; an
   unreadable re-read is 504/`unknown`.
   403 and 404 from the delete are definitive and skip the re-read
 - `/bulk-actions` status is `bulk_status_code(codes)`, ranked by
@@ -202,7 +203,8 @@ uv run pytest --cov=calendar_agent  # With coverage
   The envelope `error` is always set when any item did not succeed
   (`bulk_error_summary`). After the first `unknown` outcome the loop stops
   and the remaining items are `not_attempted` (the operator is not
-  answering, or the answer was lost; each further gated call could hold
+  answering, or the answer was lost or could not be read; each further
+  gated call could hold
   the connection another full `CONFIRM_TIMEOUT`, queue another approval, or
   end `unknown` too)
 - Mutations use `CONFIRM_TIMEOUT` (env `PROXY_CONFIRM_TIMEOUT`, default
