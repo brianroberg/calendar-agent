@@ -52,6 +52,15 @@ LOOKUP_FAILED = {
     ),
 }
 
+# The ``message`` of a delete that was sent, got no usable answer, and whose
+# event is still there. A delete that timed out has its own wording, which
+# tests/test_calendar_server.py pins.
+SENT_BUT_UNANSWERED_DELETE = (
+    "Deletion outcome unknown: the delete may have reached Google but no answer "
+    "that could be read came back, and the event is still present; the deletion "
+    "may yet take effect. Re-verify before acting"
+)
+
 EVENTS_PATH = "/calendars/primary/events"
 EVENT_PATH = f"{EVENTS_PATH}/e1"
 # Every route whose answer is one event: (method, path, body).
@@ -161,6 +170,7 @@ class TestDelete:
         assert message.startswith("Deletion outcome unknown: ")
         assert "timeout" not in message
         assert "operator" not in message
+        assert message == SENT_BUT_UNANSWERED_DELETE
 
     def test_event_gone_is_success(self, client_no_mocks, proxy):
         proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
@@ -332,6 +342,9 @@ class TestNoReadableAnswerToAWrite:
         assert response.status_code == 504
         assert response.json()["outcome"] == "unknown"
         assert response.json()["error"].startswith("Outcome unknown: ")
+        # Not the wording of a timeout, which tells the caller that the
+        # operator may still approve the delete.
+        assert response.json()["message"] == SENT_BUT_UNANSWERED_DELETE
         assert proxy.sent == ["DELETE", "GET"]
 
     def test_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy, error):
@@ -551,6 +564,7 @@ class TestSuccessStatusWithAnUnreadableBody:
         data = response.json()
         assert data["outcome"] == "unknown"
         assert data["error"].startswith("Outcome unknown: ")
+        assert data["message"] == SENT_BUT_UNANSWERED_DELETE
         assert proxy.sent == ["DELETE", "GET"]
 
     @pytest.mark.parametrize("body", UNREADABLE_BODIES)

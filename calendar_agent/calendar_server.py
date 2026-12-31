@@ -930,8 +930,8 @@ async def verified_delete(
         else:
             unknown_message = (
                 "Deletion outcome unknown: the delete may have reached Google but "
-                "no complete answer came back, and the event is still present; the "
-                "deletion may yet take effect. Re-verify before acting"
+                "no answer that could be read came back, and the event is still "
+                "present; the deletion may yet take effect. Re-verify before acting"
             )
     except Exception as e:
         claim, claim_error = "failed", format_proxy_error(e)
