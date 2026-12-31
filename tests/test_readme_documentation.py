@@ -492,3 +492,21 @@ def test_sending_a_create_again_is_advised_only_under_its_condition(subtests):
     with subtests.test("/openapi.json: event_id"):
         assert "only where a successful create has already answered" in parameter["description"]
         assert "do not send it again" in parameter["description"]
+
+
+def test_not_used_is_described_as_about_this_create(subtests):
+    """ "not_used" says this create did not take the id. It does not say
+    that nothing is under the id (review of pull request #22, item 3a)."""
+    from calendar_agent.calendar_server import EVENT_ID_STATE_MEANINGS, EventIdState
+
+    section = " ".join(_readme_create_section().split())
+    row = re.search(r'\| `"not_used"` \|[^\n]*', _readme_create_section()).group(0)
+    with subtests.test("README row"):
+        assert "names no event" not in row
+        assert "does not say whether" in row
+    with subtests.test("README section"):
+        assert "names no event" not in section
+    with subtests.test("/openapi.json"):
+        meaning = EVENT_ID_STATE_MEANINGS[EventIdState.NOT_USED]
+        assert "names no event" not in meaning
+        assert "does not say whether" in meaning

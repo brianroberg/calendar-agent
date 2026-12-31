@@ -566,6 +566,127 @@ class TestAfterNoUsableAnswerToACreateUnderTheCallersId:
         assert "deleted" in data["error"][len(was):]
 
 
+EXISTS_SENTENCE = (
+    "An event is on the calendar under the requested id and is shown in existing_event."
+)
+MAY_BE_ELSEWHERE_SENTENCE = (
+    "This answer does not show that this request made it, and an event this "
+    "request made may be under another id."
+)
+NOT_SENT_SENTENCE = "The proxy says this request was not sent, so this request did not make it."
+# api-proxy's two 502s for a write it did not send to Google (its upstream.py).
+NOT_SENT_ANSWERS = [
+    pytest.param(
+        (502, {
+            "error": "backend_error",
+            "message": (
+                "Could not reach upstream calendar.example (ConnectError); "
+                "the request was not sent"
+            ),
+        }),
+        id="could-not-reach-upstream",
+    ),
+    pytest.param(
+        (502, {
+            "error": "backend_error",
+            "message": (
+                "The lookup before the write failed, so the write was not sent: "
+                "made-up reason"
+            ),
+        }),
+        id="lookup-before-the-write-failed",
+    ),
+]
+
+
+class TestWhatIsSaidOfAnEventUnderTheCallersId:
+    """Under an id the caller named, an event found by the read is shown, and
+    the words say what is established and no more (review of pull request
+    #22, item 3)."""
+
+    @pytest.mark.parametrize(
+        "answer",
+        [*LOST_ANSWERS, pytest.param((500, GOOGLE_FAILED), id="google-500"),
+         pytest.param((503, GOOGLE_FAILED), id="google-503")],
+    )
+    @pytest.mark.parametrize("passes_ids", [True, False])
+    def test_it_is_not_said_to_be_this_requests_or_an_earlier_ones(
+        self, client_no_mocks, monkeypatch, answer, passes_ids
+    ):
+        """Behind a proxy that drops ids the event under the id is an older
+        one, and the event this request made is under another id. The words
+        fit both proxies."""
+        proxy = install(monkeypatch, StandInProxy(passes_ids=passes_ids))
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        proxy.create_answer = answer
+        response = create(client_no_mocks, event_id="0a1v9")
+        data = response.json()
+        assert data["event_id_state"] == "exists"
+        assert data["existing_event"]["summary"] == "Older"
+        was = error_of_an_update(client_no_mocks, proxy)
+        assert data["error"].startswith(was)
+        assert data["error"].endswith(f"{EXISTS_SENTENCE} {MAY_BE_ELSEWHERE_SENTENCE}")
+        assert "not known" not in data["error"][len(was):]
+        assert "earlier" not in data["error"][len(was):]
+        if not passes_ids and answer is not httpx.ReadTimeout:
+            # The event this request made is there, under an id Google chose.
+            assert "googlechosen001" in proxy.events
+
+    @pytest.mark.parametrize("answer", NOT_SENT_ANSWERS)
+    def test_when_the_proxy_says_the_request_was_not_sent_this_request_did_not_make_it(
+        self, client_no_mocks, proxy, answer
+    ):
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        proxy.create_applies = False
+        proxy.create_answer = answer
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert response.status_code == 502
+        data = response.json()
+        assert data["event_id_state"] == "exists"
+        was = error_of_an_update(client_no_mocks, proxy)
+        assert data["error"].startswith(was)
+        assert data["error"].endswith(f"{EXISTS_SENTENCE} {NOT_SENT_SENTENCE}")
+        assert "may be under another id" not in data["error"]
+        assert "not known" not in data["error"]
+
+    def test_a_google_error_is_not_read_as_not_sent(self, client_no_mocks, proxy):
+        """The words for "not sent" are api-proxy's own; a failure that does
+        not carry them gets the sentence that claims less."""
+        proxy.create_answer = (500, GOOGLE_FAILED)
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        data = create(client_no_mocks, event_id="0a1v9").json()
+        assert NOT_SENT_SENTENCE not in data["error"]
+
+    def test_an_unknown_outcome_is_not_read_as_not_sent_whatever_its_words(
+        self, client_no_mocks, proxy
+    ):
+        """ "backend_outcome_unknown" is the proxy saying the request may have
+        reached Google. Its message is not searched for "not sent"."""
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        proxy.create_answer = (502, {
+            "error": "backend_outcome_unknown",
+            "message": "made-up text in which the request was not sent appears",
+        })
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert response.status_code == 504
+        data = response.json()
+        assert data["event_id_state"] == "exists"
+        assert data["error"].endswith(f"{EXISTS_SENTENCE} {MAY_BE_ELSEWHERE_SENTENCE}")
+
+    def test_not_used_does_not_say_the_id_is_free(self, client_no_mocks, older_proxy):
+        """Behind a proxy that drops ids, a create under an id that an
+        existing event holds succeeds under another id and says "not_used".
+        That is about this create; the older event is still under the id."""
+        older_proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["event_id_state"] == "not_used"
+        assert data["event"]["id"] == "googlechosen001"
+        assert data["existing_event"] is None
+        assert set(older_proxy.events) == {"0a1v9", "googlechosen001"}
+
+
 class TestAnOlderProxyAndNoUsableAnswer:
     """The id never reached Google, so the read finds nothing while the event
     is on the calendar under another id. "Not found" must not become "failed"

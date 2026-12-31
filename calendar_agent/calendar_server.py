@@ -794,14 +794,17 @@ EVENT_ID_STATE_MEANINGS: dict[EventIdState, str] = {
     ),
     EventIdState.NOT_USED: (
         "the create succeeded and the event in `event` does not carry "
-        "requested_event_id, so that id names no event: use event.id. An "
-        "api-proxy that drops the id of a create is answered this way"
+        "requested_event_id: this create did not take that id, and the new "
+        "event's id is event.id. It does not say whether another event is "
+        "under requested_event_id. An api-proxy that drops the id of a "
+        "create is answered this way"
     ),
     EventIdState.EXISTS: (
         "the id was named by the caller (event_id), the create was not "
         "answered with a success, and a read shows an event with that id on "
         "the calendar; it is in existing_event. This answer does not show "
-        "that this request made it"
+        "that this request made it, and behind an api-proxy that drops ids "
+        "an event this request made is under another id"
     ),
     EventIdState.DELETED: (
         "the create was not answered with a success, and a read shows that "
@@ -1015,6 +1018,21 @@ async def event_presence(client, calendar_id: str, event_id: str) -> str:
     if status is None:
         return "inconclusive"
     return "gone" if status == "cancelled" else "present"
+
+
+# api-proxy's words, in the message of a 502, for a write it did not send to
+# Google (its upstream.py: the connection to Google could not be made, or a
+# lookup it makes before a write failed).
+PROXY_NOT_SENT_PHRASES = ("the request was not sent", "the write was not sent")
+
+
+def proxy_says_not_sent(e: Exception) -> bool:
+    """Whether a 5xx from the proxy says, in those words, that it did not
+    send the request on. A failure that does not carry them is not taken to
+    say so."""
+    return isinstance(e, ProxyServerError) and any(
+        phrase in str(e) for phrase in PROXY_NOT_SENT_PHRASES
+    )
 
 
 # The statuses Google gives an event that is on the calendar. `cancelled` is a
@@ -1517,10 +1535,18 @@ async def create_event(
                 ),
             }[state]
         elif state is EventIdState.EXISTS:
+            # Under an id the caller named. What is established is that an
+            # event is under the id. Behind a proxy that drops ids it is an
+            # older event, and one this request made is under another id.
             error += (
-                " An event with the requested id is on the calendar and is shown "
-                "in existing_event; whether this request or an earlier one made "
-                "it is not known."
+                " An event is on the calendar under the requested id and is "
+                "shown in existing_event. "
+            ) + (
+                "The proxy says this request was not sent, so this request did "
+                "not make it."
+                if proxy_says_not_sent(e)
+                else "This answer does not show that this request made it, and an "
+                "event this request made may be under another id."
             )
         elif state is EventIdState.DELETED:
             error += " The requested id belongs to a deleted event, shown in existing_event."
