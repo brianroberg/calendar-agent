@@ -1022,8 +1022,11 @@ async def event_presence(client, calendar_id: str, event_id: str) -> str:
 
 
 # api-proxy's words, in the message of a 502, for a write it did not send to
-# Google (its upstream.py: the connection to Google could not be made, or a
-# lookup it makes before a write failed).
+# Google (its upstream.py). The first is what a create gets when the
+# connection to Google could not be made. The second is given today only to
+# a delete or an RSVP, whose lookup before the write failed; a create has no
+# such lookup, so it does not get it. It is kept as a guard, in case a create
+# is given one.
 PROXY_NOT_SENT_PHRASES = ("the request was not sent", "the write was not sent")
 
 

@@ -662,7 +662,11 @@ MAY_BE_ELSEWHERE_SENTENCE = (
     "request made may be under another id."
 )
 NOT_SENT_SENTENCE = "The proxy says this request was not sent, so this request did not make it."
-# api-proxy's two 502s for a write it did not send to Google (its upstream.py).
+# api-proxy's two 502s for a write it did not send to Google (its
+# upstream.py). A create gets the first today. The second is one api-proxy
+# gives only to a delete or an RSVP today (the lookup it makes before those
+# writes failed); the match for it is kept as a guard, and it is tested here
+# as that: a create answered in those words, should api-proxy ever send them.
 NOT_SENT_ANSWERS = [
     pytest.param(
         (502, {
@@ -682,7 +686,7 @@ NOT_SENT_ANSWERS = [
                 "made-up reason"
             ),
         }),
-        id="lookup-before-the-write-failed",
+        id="words-of-a-delete-or-rsvp-lookup-kept-as-a-guard",
     ),
 ]
 
@@ -724,6 +728,10 @@ class TestWhatIsSaidOfAnEventUnderTheCallersId:
     def test_when_the_proxy_says_the_request_was_not_sent_this_request_did_not_make_it(
         self, client_no_mocks, proxy, answer
     ):
+        """The first answer is the one api-proxy gives a create it could not
+        send. The second is in words api-proxy gives only to a delete or an
+        RSVP today; it is here because the match for it is kept as a guard
+        (second review of pull request #22, item 4)."""
         proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
         proxy.create_applies = False
         proxy.create_answer = answer
