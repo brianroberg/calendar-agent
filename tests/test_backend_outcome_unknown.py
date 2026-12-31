@@ -7,12 +7,18 @@ been applied, so reporting it as failed invites a retry and a duplicate event.
 The same holds one step nearer, when the connection to the proxy itself breaks
 after the write was sent.
 
+An answer that arrives but cannot be read is the same case again (issue #19):
+the write went out, so its outcome is unknown.
+
 These tests run the real routes and the real proxy client; the HTTP transport
 to the proxy is replaced by a handler that records what was sent, or, in
-``TestRealSocket``, the proxy is a loopback server that takes the request and
-hangs up.
+``TestRealSocket`` and ``TestRealSocketUnreadableAnswer``, the proxy is a
+loopback server that takes the request and hangs up or answers unreadably.
+``TestTwoWritesOpenAtOnceOnOneClient`` calls the proxy client itself.
 """
 
+import asyncio
+import contextlib
 import functools
 import json
 import threading
@@ -22,6 +28,7 @@ import httpx
 import pytest
 
 from calendar_agent import calendar_server
+from calendar_agent.exceptions import ProxyForbiddenError, ProxyOutcomeUnknownError
 from calendar_agent.proxy_client import CalendarProxyClient
 from tests.factories import AUTH_USER_EMAIL
 
@@ -48,6 +55,15 @@ LOOKUP_FAILED = {
         "The lookup before the write failed, so the write was not sent: " + UNKNOWN_MESSAGE
     ),
 }
+
+# The ``message`` of a delete that was sent, got no usable answer, and whose
+# event is still there. A delete that timed out has its own wording, which
+# tests/test_calendar_server.py pins.
+SENT_BUT_UNANSWERED_DELETE = (
+    "Deletion outcome unknown: the delete may have reached Google but no answer "
+    "that could be read came back, and the event is still present; the deletion "
+    "may yet take effect. Re-verify before acting"
+)
 
 EVENTS_PATH = "/calendars/primary/events"
 EVENT_PATH = f"{EVENTS_PATH}/e1"
@@ -158,6 +174,7 @@ class TestDelete:
         assert message.startswith("Deletion outcome unknown: ")
         assert "timeout" not in message
         assert "operator" not in message
+        assert message == SENT_BUT_UNANSWERED_DELETE
 
     def test_event_gone_is_success(self, client_no_mocks, proxy):
         proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
@@ -288,15 +305,26 @@ def test_a_read_is_a_plain_failure(client_no_mocks, proxy, path):
 DROPPED = [
     httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError,
 ]
+# An answer arrived, so the write was sent, but its body could not be decoded
+# (issue #19).
+UNDECODABLE = [httpx.DecodingError]
 # Nothing was written to the proxy.
 NOT_CONNECTED = [
     httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError,
     httpx.UnsupportedProtocol, httpx.LocalProtocolError,
 ]
+# Each hop answered the write with a redirect instead of acting on it. The
+# client does not follow redirects, so httpx does not raise this today; it is
+# here so that moving it to the "unknown" side takes a deliberate change to
+# this list (issue #19).
+REDIRECTED = [httpx.TooManyRedirects]
 
 
-@pytest.mark.parametrize("error", DROPPED)
-class TestConnectionToTheProxyDropped:
+@pytest.mark.parametrize("error", DROPPED + UNDECODABLE)
+class TestNoReadableAnswerToAWrite:
+    """The write may have reached the proxy (the connection dropped) or did
+    reach it (an answer came back that could not be decoded)."""
+
     @pytest.mark.parametrize("write", EVENT_WRITES)
     def test_single_event_write_is_unknown_and_sent_once(
         self, client_no_mocks, proxy, write, error
@@ -318,6 +346,9 @@ class TestConnectionToTheProxyDropped:
         assert response.status_code == 504
         assert response.json()["outcome"] == "unknown"
         assert response.json()["error"].startswith("Outcome unknown: ")
+        # Not the wording of a timeout, which tells the caller that the
+        # operator may still approve the delete.
+        assert response.json()["message"] == SENT_BUT_UNANSWERED_DELETE
         assert proxy.sent == ["DELETE", "GET"]
 
     def test_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy, error):
@@ -369,9 +400,10 @@ class TestConnectionToTheProxyDropped:
         assert proxy.sent == ["GET"]
 
 
-@pytest.mark.parametrize("error", NOT_CONNECTED)
-class TestWriteThatNeverLeft:
-    """The four dropped-connection errors are named; these are not among them."""
+@pytest.mark.parametrize("error", NOT_CONNECTED + REDIRECTED)
+class TestWriteThatStaysFailed:
+    """The errors that mean "unknown" are named one by one in the client; these
+    are not among them."""
 
     @pytest.mark.parametrize("write", EVENT_WRITES)
     def test_single_event_write_stays_failed(self, client_no_mocks, proxy, write, error):
@@ -475,3 +507,496 @@ class TestRealSocket:
         response = send(client_no_mocks, "GET", EVENT_PATH)
         assert response.status_code == 502
         assert "Outcome unknown" not in response.json()["error"]
+
+
+def test_an_undecodable_answer_is_not_called_a_broken_connection(client_no_mocks, proxy):
+    """The proxy answered; telling the caller the connection broke would be untrue."""
+    proxy.write = httpx.DecodingError
+    error = send(client_no_mocks, *EVENT_WRITES["create"]).json()["error"]
+    assert error.startswith("Outcome unknown: ")
+    assert "could not be decoded" in error
+    assert "connection" not in error
+
+
+# Bodies of a 2xx that are not the JSON object a write is answered with.
+UNREADABLE_BODIES = [
+    pytest.param(b"OK", id="not-json"),
+    pytest.param(b"", id="empty"),
+    pytest.param(b"<html>Done</html>", id="html"),
+    pytest.param(b"\xff\xfe", id="not-text"),
+    pytest.param(b"[]", id="json-list"),
+    pytest.param(b'"done"', id="json-string"),
+    pytest.param(b"null", id="json-null"),
+    pytest.param(b"7", id="json-number"),
+]
+
+
+class TestSuccessStatusWithAnUnreadableBody:
+    """The proxy answered a write 2xx, which says the write was made, but the
+    body is not a JSON object. That is not a failure (issue #19)."""
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_is_unknown_and_sent_once(
+        self, client_no_mocks, proxy, write, body
+    ):
+        proxy.write = (200, body)
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 504
+        data = response.json()
+        assert set(data) == {"success", "event", "error", "warnings"}
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["error"].startswith("Outcome unknown: The proxy answered 200")
+        assert "before retrying" in data["error"]
+        assert len(proxy.sent) == 1
+
+    @pytest.mark.parametrize("status", [201, 202, 203, 204, 206, 299])
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_any_other_2xx_is_treated_the_same(self, client_no_mocks, proxy, write, status):
+        proxy.write = (status, b"")
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 504
+        assert response.json()["error"].startswith(f"Outcome unknown: The proxy answered {status}")
+        assert len(proxy.sent) == 1
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    def test_delete_with_the_event_still_present_is_unknown(self, client_no_mocks, proxy, body):
+        proxy.write = (200, body)
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        data = response.json()
+        assert data["outcome"] == "unknown"
+        assert data["error"].startswith("Outcome unknown: ")
+        assert data["message"] == SENT_BUT_UNANSWERED_DELETE
+        assert proxy.sent == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    def test_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy, body):
+        proxy.write = (200, body)
+        proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 200
+        assert response.json()["outcome"] == "succeeded"
+        assert proxy.sent == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("operation", BULK_OPS)
+    def test_bulk_item_is_unknown_and_stops_the_batch(
+        self, client_no_mocks, proxy, operation, body
+    ):
+        proxy.write = (200, body)
+        operations = [BULK_OPS[operation], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        data = response.json()
+        assert [r["outcome"] for r in data["results"]] == ["unknown", "not_attempted"]
+        assert data["error_count"] == 0
+        assert len(proxy.writes) == 1
+
+
+# The ``error`` for a 2xx that is not a JSON object. It says "may have been":
+# on a delete the same envelope can say the event is still present.
+UNREADABLE_2XX_ERROR = (
+    "Outcome unknown: The proxy answered 200, but the body of its answer could not "
+    "be read as a JSON object; the write may have been applied. Verify by "
+    "re-reading the resource before retrying."
+)
+
+
+class TestUnreadable2xxWording:
+    """The message is as hedged as the other unknown messages (review of pull
+    request #20, item 3)."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write(self, client_no_mocks, proxy, write):
+        proxy.write = (200, b"OK")
+        error = send(client_no_mocks, *EVENT_WRITES[write]).json()["error"]
+        assert error == UNREADABLE_2XX_ERROR
+        assert "probably" not in error
+
+    def test_delete_with_the_event_still_present(self, client_no_mocks, proxy):
+        """``message`` says the event is still there, so ``error`` must not
+        say the delete was probably applied."""
+        proxy.write = (200, b"OK")
+        data = send(client_no_mocks, "DELETE", EVENT_PATH).json()
+        assert "still present" in data["message"]
+        assert data["error"] == UNREADABLE_2XX_ERROR
+        assert "probably" not in data["error"]
+
+    def test_bulk_item(self, client_no_mocks, proxy):
+        proxy.write = (200, b"OK")
+        response = send(
+            client_no_mocks, "POST", "/bulk-actions", {"operations": [BULK_OPS["update"]]}
+        )
+        assert response.json()["results"][0]["error"] == UNREADABLE_2XX_ERROR
+
+
+class TestAnswersThisLeavesAlone:
+    """What the unreadable-2xx rule must not catch."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_a_2xx_with_a_json_object_is_success(self, client_no_mocks, proxy, write):
+        proxy.write = (200, EVENT)
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+        assert response.json()["event"] == EVENT
+
+    @pytest.mark.parametrize(
+        "body", [{}, {"success": True}, EVENT], ids=["empty-object", "success", "event"]
+    )
+    @pytest.mark.parametrize("status", [200, 202])
+    def test_a_2xx_with_a_json_object_to_a_delete_is_a_claim_of_success(
+        self, client_no_mocks, proxy, status, body
+    ):
+        """The README's delete table: "success | still present | 502 | failed"
+        (review of pull request #20, item 7)."""
+        proxy.write = (status, body)
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 502
+        data = response.json()
+        assert data["outcome"] == "failed"
+        assert data["message"] == (
+            "Proxy reported the deletion complete, but the event is still present"
+        )
+        assert proxy.sent == ["DELETE", "GET"]
+
+    def test_a_204_to_a_delete_is_a_claim_of_success(self, client_no_mocks, proxy):
+        """204 is what a delete is answered with. The event is still there, so
+        the claim is contradicted: failed, as before, not unknown."""
+        proxy.write = (204, b"")
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 502
+        data = response.json()
+        assert data["outcome"] == "failed"
+        assert data["message"] == (
+            "Proxy reported the deletion complete, but the event is still present"
+        )
+
+    def test_a_204_to_a_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy):
+        proxy.write = (204, b"")
+        proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 200
+        assert response.json()["message"] == "Event deleted successfully"
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("status", [300, 301, 302, 303, 307, 308, 399])
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_a_3xx_is_not_treated_as_the_2xx_case(
+        self, client_no_mocks, proxy, write, status, body
+    ):
+        """The rule stops at 299. A redirect does not say the write was made,
+        and what it is answered with is not changed by this rule (review of
+        pull request #20, item 6)."""
+        proxy.write = (status, body)
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code != 504
+        assert "Outcome unknown" not in (response.json()["error"] or "")
+        assert len(proxy.sent) == 1
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 500, 502, 503])
+    def test_an_error_status_keeps_its_meaning(self, client_no_mocks, proxy, status, body):
+        proxy.write = (status, body)
+        response = send(client_no_mocks, *EVENT_WRITES["create"])
+        assert response.status_code != 504
+        assert response.json()["success"] is False
+        assert "Outcome unknown" not in response.json()["error"]
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES[:4])
+    @pytest.mark.parametrize("path", ["/calendars", "/calendars/primary", EVENTS_PATH, EVENT_PATH])
+    def test_a_read_is_not_reported_as_unknown(self, client_no_mocks, proxy, path, body):
+        """A read changed nothing; this change leaves its answer as it was."""
+        proxy.read = (200, body)
+        response = send(client_no_mocks, "GET", path)
+        assert response.status_code == 500
+        assert response.json()["success"] is False
+        assert "Outcome unknown" not in response.json()["error"]
+
+# What a loopback proxy can answer a write with that cannot be read:
+# (extra headers, body).
+UNREADABLE_ANSWERS = {
+    # httpx raises DecodingError while reading it.
+    "undecodable": ({"Content-Encoding": "gzip"}, b"this is not gzip"),
+    # Read without error, and then not the JSON object a write is answered with.
+    "not-json": ({}, b"OK"),
+    "empty": ({}, b""),
+    "json-list": ({"Content-Type": "application/json"}, b"[]"),
+}
+
+
+class _UnreadableAnswerHandler(BaseHTTPRequestHandler):
+    """Reads the whole request, records it, and answers a write with a complete
+    answer whose body cannot be read (``server.unreadable``), under the status
+    ``server.write_status``. A GET is answered under ``server.read_status``,
+    with the event unless ``server.unreadable_reads``."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _take(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.received.append((self.command, body))
+        self.close_connection = True
+        readable = self.command == "GET" and not self.server.unreadable_reads
+        headers, content = ({}, json.dumps(EVENT).encode()) if readable else self.server.unreadable
+        self.send_response(
+            self.server.read_status if self.command == "GET" else self.server.write_status
+        )
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _take
+
+    def log_message(self, *args):
+        pass
+
+
+@contextlib.contextmanager
+def _unreadable_proxy(monkeypatch, kind: str):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UnreadableAnswerHandler)
+    server.daemon_threads = True
+    server.received = []
+    server.unreadable = UNREADABLE_ANSWERS[kind]
+    server.unreadable_reads = False
+    server.write_status = 200
+    server.read_status = 200
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(
+        calendar_server,
+        "get_calendar_client",
+        lambda: CalendarProxyClient(
+            proxy_url=f"http://127.0.0.1:{server.server_port}", api_key="k"
+        ),
+    )
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.fixture(params=UNREADABLE_ANSWERS)
+def unreadable_proxy(request, monkeypatch):
+    with _unreadable_proxy(monkeypatch, request.param) as server:
+        yield server
+
+
+@pytest.fixture
+def undecodable_proxy(monkeypatch):
+    with _unreadable_proxy(monkeypatch, "undecodable") as server:
+        yield server
+
+
+class TestRealSocketUnreadableAnswer:
+    """A whole 200 came back for a write, over a real connection, and could not
+    be read (issue #19)."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write(self, client_no_mocks, unreadable_proxy, write):
+        method, path, body = EVENT_WRITES[write]
+        response = send(client_no_mocks, method, path, body)
+        assert response.status_code == 504
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["error"].startswith("Outcome unknown: ")
+        assert "before retrying" in data["error"]
+        assert [command for command, _ in unreadable_proxy.received] == [method]
+        assert json.loads(unreadable_proxy.received[0][1])  # the whole body arrived
+
+    def test_delete_with_the_event_still_present(self, client_no_mocks, unreadable_proxy):
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert [command for command, _ in unreadable_proxy.received] == ["DELETE", "GET"]
+
+    def test_bulk_stops_at_the_item(self, client_no_mocks, unreadable_proxy):
+        operations = [BULK_OPS["update"], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        assert [r["outcome"] for r in response.json()["results"]] == ["unknown", "not_attempted"]
+        assert [command for command, _ in unreadable_proxy.received] == ["PUT"]
+
+    def test_a_read_is_not_reported_as_unknown(self, client_no_mocks, unreadable_proxy):
+        """A read changed nothing; this change leaves its answer as it was."""
+        unreadable_proxy.unreadable_reads = True
+        response = send(client_no_mocks, "GET", EVENT_PATH)
+        assert response.status_code in (500, 502)
+        assert response.json()["success"] is False
+        assert "Outcome unknown" not in response.json()["error"]
+
+
+# What each "not done" status from the proxy is answered with when its body
+# can be read (calendar_server.error_status_code). 502 is not in the table: a
+# readable 502 is "failed" or "unknown" by what its body says, so the status
+# alone does not say which.
+ERROR_STATUSES = {400: 400, 401: 502, 403: 403, 404: 404, 409: 502, 410: 404,
+                  500: 502, 503: 502}
+
+
+class TestRealSocketUndecodableErrorAnswer:
+    """The status line arrived with a 4xx or 5xx, and the body could not be
+    decoded. The status keeps its meaning (review of pull request #20, item 1),
+    except a 502: the proxy sends 502 both for a request it did not send and,
+    with ``backend_outcome_unknown`` in the body, for one that may have reached
+    Google, so with the body lost a 502 is unknown (second review, item 1)."""
+
+    @pytest.mark.parametrize("status", ERROR_STATUSES)
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_keeps_the_meaning_of_the_status(
+        self, client_no_mocks, undecodable_proxy, write, status
+    ):
+        undecodable_proxy.write_status = status
+        method, path, body = EVENT_WRITES[write]
+        response = send(client_no_mocks, method, path, body)
+        assert response.status_code == ERROR_STATUSES[status]
+        data = response.json()
+        assert data["success"] is False
+        assert "Outcome unknown" not in data["error"]
+        assert f"answered {status}" in data["error"]
+        assert "could not be decoded" in data["error"]
+        assert [command for command, _ in undecodable_proxy.received] == [method]
+
+    @pytest.mark.parametrize("status", [403, 404])
+    def test_a_refused_delete_is_failed_and_is_not_re_read(
+        self, client_no_mocks, undecodable_proxy, status
+    ):
+        undecodable_proxy.write_status = status
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == status
+        assert response.json()["outcome"] == "failed"
+        assert [command for command, _ in undecodable_proxy.received] == ["DELETE"]
+
+    def test_a_delete_answered_500_with_the_event_still_present_is_failed(
+        self, client_no_mocks, undecodable_proxy
+    ):
+        undecodable_proxy.write_status = 500
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 502
+        assert response.json()["outcome"] == "failed"
+        assert [command for command, _ in undecodable_proxy.received] == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_answered_502_is_unknown(
+        self, client_no_mocks, undecodable_proxy, write
+    ):
+        undecodable_proxy.write_status = 502
+        method, path, body = EVENT_WRITES[write]
+        response = send(client_no_mocks, method, path, body)
+        assert response.status_code == 504
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"].startswith("Outcome unknown: ")
+        assert "could not be decoded" in data["error"]
+        assert [command for command, _ in undecodable_proxy.received] == [method]
+
+    def test_a_delete_answered_502_with_the_event_still_present_is_unknown(
+        self, client_no_mocks, undecodable_proxy
+    ):
+        undecodable_proxy.write_status = 502
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert [command for command, _ in undecodable_proxy.received] == ["DELETE", "GET"]
+
+    def test_a_bulk_run_stops_at_an_item_answered_502(self, client_no_mocks, undecodable_proxy):
+        undecodable_proxy.write_status = 502
+        operations = [BULK_OPS["update"], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        assert [r["outcome"] for r in response.json()["results"]] == ["unknown", "not_attempted"]
+        assert [command for command, _ in undecodable_proxy.received] == ["PUT"]
+
+    def test_a_bulk_run_goes_on_after_a_rejection(self, client_no_mocks, undecodable_proxy):
+        undecodable_proxy.write_status = 403
+        response = send(
+            client_no_mocks, "POST", "/bulk-actions", {"operations": list(BULK_OPS.values())}
+        )
+        assert response.status_code == 403
+        assert [r["outcome"] for r in response.json()["results"]] == ["failed"] * 3
+        assert [command for command, _ in undecodable_proxy.received] == ["PUT", "PATCH", "DELETE"]
+
+    @pytest.mark.parametrize("status", [200, 201, 302])
+    def test_any_status_below_400_is_still_unknown(
+        self, client_no_mocks, undecodable_proxy, status
+    ):
+        """A 2xx says the write was made. A 3xx says neither, and stays on the
+        cautious side."""
+        undecodable_proxy.write_status = status
+        response = send(client_no_mocks, *EVENT_WRITES["create"])
+        assert response.status_code == 504
+        assert response.json()["error"].startswith("Outcome unknown: ")
+        assert "could not be decoded" in response.json()["error"]
+
+    @pytest.mark.parametrize("status", [403, 404, 502])
+    def test_a_read_answered_with_an_undecodable_error_is_as_before(
+        self, client_no_mocks, undecodable_proxy, status
+    ):
+        undecodable_proxy.unreadable_reads = True
+        undecodable_proxy.read_status = status
+        response = send(client_no_mocks, "GET", EVENT_PATH)
+        assert response.status_code == 502
+        assert response.json()["error"].startswith("Proxy error: Proxy connection failed")
+        assert [command for command, _ in undecodable_proxy.received] == ["GET"]
+
+
+class _HeldUndecodableBody(httpx.AsyncByteStream):
+    """A body that cannot be decoded and does not arrive until two such bodies
+    are being read. httpx runs the response hooks before it reads a body, so by
+    then the status of both answers has been noted."""
+
+    def __init__(self, being_read: list[int], both: asyncio.Event):
+        self.being_read = being_read
+        self.both = both
+
+    async def __aiter__(self):
+        self.being_read.append(1)
+        if len(self.being_read) == 2:
+            self.both.set()
+        await self.both.wait()
+        yield b"this is not gzip"
+
+
+class TestTwoWritesOpenAtOnceOnOneClient:
+    """The service uses one CalendarProxyClient for every request
+    (get_calendar_client), so the status noted for one answer must not be read
+    for another (second review of pull request #20, item 4)."""
+
+    async def test_each_undecodable_answer_keeps_its_own_status(self, monkeypatch):
+        statuses = {"POST": 200, "PATCH": 403}
+        being_read: list[int] = []
+        both = asyncio.Event()
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                statuses[request.method],
+                headers={"Content-Encoding": "gzip"},
+                stream=_HeldUndecodableBody(being_read, both),
+            )
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(answer)),
+        )
+        client = CalendarProxyClient(proxy_url="http://proxy.invalid", api_key="k")
+        created, patched = await asyncio.wait_for(
+            asyncio.gather(
+                client.create_event("primary", EVENT_BODY),
+                client.patch_event("primary", "e1", {"summary": "Renamed"}),
+                return_exceptions=True,
+            ),
+            timeout=10,
+        )
+        # Answered 200: the write may have been made.
+        assert type(created) is ProxyOutcomeUnknownError
+        # Answered 403: refused.
+        assert type(patched) is ProxyForbiddenError

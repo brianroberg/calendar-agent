@@ -138,12 +138,20 @@ uv run pytest --cov=calendar_agent  # With coverage
   reached Google, but no complete answer came back. The same goes for a write
   whose connection to the proxy breaks (`DROPPED_CONNECTION_ERRORS`, four
   httpx errors by name; a write that could not connect was not sent and stays
-  `ProxyError`). Catch the base class
-  wherever `unknown` is decided. Both checks are in `CalendarProxyClient._send`
+  `ProxyError`), and for a write whose answer arrived and cannot be read
+  (issue #19): httpx could not decode it (`UNDECODABLE_ANSWER_ERRORS`; when
+  the status of that answer, which a response hook in `_send` keeps, is a
+  4xx, or a 5xx other than 502, the answer goes on to `_handle_response`
+  under its status instead), or it
+  is a 2xx whose body is not a JSON object (`_is_unreadable_success`; a 204
+  to a delete has no body by design and is read as its claim of
+  success). Catch the base class
+  wherever `unknown` is decided. These checks are in `CalendarProxyClient._send`
   and skip GETs, so a new write method that uses `_send` is covered and a
-  read stays a plain `ProxyError`. A 502 with `backend_error`, with `error`
+  read is answered as before. A 502 with `backend_error`, with `error`
   missing or unrecognised, or with a body that is not JSON is a plain
-  `ProxyError` too. `tests/test_backend_outcome_unknown.py` pins this
+  `ProxyError`, and `TooManyRedirects` is too.
+  `tests/test_backend_outcome_unknown.py` pins this
 - Use `ProxyRequestError` for any other 4xx (it carries the proxy's status
   and message; `error_status_code` passes 400 through and maps the rest to
   502 — 404/410 never reach it, they are `ProxyNotFoundError`)
@@ -185,8 +193,9 @@ uv run pytest --cov=calendar_agent  # With coverage
 - **Deletes are verified server-side** (`verified_delete`): the proxy's
   answer is a claim; the re-read (`event_presence`: gone / present /
   inconclusive) decides. 200 only after the event is observed gone; a
-  success claim with the event still present is 502/`failed`; a timeout or a
-  lost answer (`ProxyOutcomeUnknownError`) with it still present is 504/`unknown`; an
+  success claim with the event still present is 502/`failed`; a timeout, a
+  lost answer or an answer that could not be read (`ProxyOutcomeUnknownError`)
+  with it still present is 504/`unknown`; an
   unreadable re-read is 504/`unknown`.
   403 and 404 from the delete are definitive and skip the re-read
 - `/bulk-actions` status is `bulk_status_code(codes)`, ranked by
@@ -194,7 +203,8 @@ uv run pytest --cov=calendar_agent  # With coverage
   The envelope `error` is always set when any item did not succeed
   (`bulk_error_summary`). After the first `unknown` outcome the loop stops
   and the remaining items are `not_attempted` (the operator is not
-  answering, or the answer was lost; each further gated call could hold
+  answering, or the answer was lost or could not be read; each further
+  gated call could hold
   the connection another full `CONFIRM_TIMEOUT`, queue another approval, or
   end `unknown` too)
 - Mutations use `CONFIRM_TIMEOUT` (env `PROXY_CONFIRM_TIMEOUT`, default

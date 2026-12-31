@@ -127,6 +127,13 @@ DROPPED_CONNECTION_ERRORS = (
     httpx.RemoteProtocolError,
 )
 
+# An answer arrived, so the write was sent, but its body could not be decoded
+# (a Content-Encoding the bytes do not match, for example). Kept apart from the
+# errors above because the message for those speaks of a broken connection
+# (issue #19). When the status of that answer is a 4xx, or a 5xx other than
+# 502, the status keeps its meaning instead: see _send.
+UNDECODABLE_ANSWER_ERRORS = (httpx.DecodingError,)
+
 
 class CalendarProxyClient:
     """Client for making authenticated requests to the Calendar API proxy."""
@@ -170,6 +177,23 @@ class CalendarProxyClient:
         except ValueError:
             return False
         return isinstance(data, dict) and data.get("error") == BACKEND_OUTCOME_UNKNOWN
+
+    def _is_unreadable_success(self, method: str, response: httpx.Response) -> bool:
+        """Whether a write was answered 2xx with a body that is not a JSON object.
+
+        The status says the write was made, so this is not a failure; the body
+        that would say what was made cannot be used (issue #19). A 204 to a
+        delete has no body by design and is not one of these.
+        """
+        if not response.is_success:
+            return False
+        if method == "delete" and response.status_code == 204:
+            return False
+        try:
+            data = response.json()
+        except ValueError:
+            return True
+        return not isinstance(data, dict)
 
     def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle response and raise appropriate exceptions for errors."""
@@ -220,19 +244,33 @@ class CalendarProxyClient:
         so that it covers every write; a read that gets the same answer changed
         nothing and stays an ordinary upstream failure. A connection that
         breaks under a write is the same case one step nearer, and is treated
-        the same way.
+        the same way; so is an answer to a write that cannot be decoded, and a
+        2xx answer to a write whose body is not a JSON object. An undecodable
+        answer whose status is a 4xx, or a 5xx other than 502, is returned
+        under that status, to be handled as any other answer with that status
+        is.
         """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
             kwargs["params"] = params
         if json_body is not None:
             kwargs["json"] = json_body
+        # httpx reads the status line and headers, runs the response hooks,
+        # and only then reads the body. A DecodingError from that read carries
+        # no response, so the hook is what keeps the status for the handler
+        # below.
+        statuses: list[int] = []
+
+        async def note_status(answer: httpx.Response) -> None:
+            statuses.append(answer.status_code)
+
         try:
             # The long CONFIRM_TIMEOUT budget is for the proxy's human-approval
             # window, which only starts once a request reaches it; connecting
             # gets the ordinary budget so an unreachable proxy fails fast.
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout, connect=READ_TIMEOUT)
+                timeout=httpx.Timeout(timeout, connect=READ_TIMEOUT),
+                event_hooks={"response": [note_status]},
             ) as client:
                 response = await getattr(client, method)(url, **kwargs)
         except httpx.ConnectTimeout as e:
@@ -256,7 +294,29 @@ class CalendarProxyClient:
                     "still be if it is approved later. Verify by re-reading the "
                     "resource before retrying."
                 ) from e
-            raise ProxyError(f"Proxy connection failed: {e}") from e
+            if method != "get" and isinstance(e, UNDECODABLE_ANSWER_ERRORS):
+                if not (statuses and statuses[-1] >= 400 and statuses[-1] != 502):
+                    raise ProxyOutcomeUnknownError(
+                        "The proxy answered, but its answer could not be decoded "
+                        f"({type(e).__name__}); the write was sent and may have been "
+                        "applied. Verify by re-reading the resource before retrying."
+                    ) from e
+                # A 4xx, or a 5xx other than 502, keeps the meaning it has with
+                # any other body: the status did arrive, and goes on to
+                # _handle_response with a body that says the real one was
+                # lost. A 502 is raised as unknown above, because the body is
+                # what tells a 502 for a request that was not sent from one
+                # for a request that may have reached Google
+                # (BACKEND_OUTCOME_UNKNOWN).
+                response = httpx.Response(
+                    statuses[-1],
+                    json={
+                        "message": f"The proxy answered {statuses[-1]}, and the body "
+                        f"of its answer could not be decoded ({type(e).__name__})"
+                    },
+                )
+            else:
+                raise ProxyError(f"Proxy connection failed: {e}") from e
 
         if method != "get" and self._is_backend_outcome_unknown(response):
             message = self._parse_error_message(
@@ -264,6 +324,12 @@ class CalendarProxyClient:
             )
             raise ProxyOutcomeUnknownError(
                 f"{message}. Verify by re-reading the resource before retrying."
+            )
+        if method != "get" and self._is_unreadable_success(method, response):
+            raise ProxyOutcomeUnknownError(
+                f"The proxy answered {response.status_code}, but the body of its "
+                "answer could not be read as a JSON object; the write may have been "
+                "applied. Verify by re-reading the resource before retrying."
             )
         return response
 
