@@ -45,6 +45,7 @@ from .calendar_utils import (
     get_event_time,
     get_time_range_rfc3339,
     is_all_day_event,
+    new_event_id,
 )
 from .exceptions import (
     LLMError,
@@ -724,6 +725,44 @@ class EventDetailResponse(BaseModel):
     )
 
 
+class EventIdState(str, Enum):
+    """What a create's answer shows about the id that was asked for.
+
+    The id is sent to the proxy with the create (issue #18). An api-proxy
+    that does not know about ids on a create drops it and answers 200, so
+    the id proves nothing by having been sent: only an event that carries it
+    does.
+    """
+    CREATED = "created"
+    NOT_USED = "not_used"
+    UNCONFIRMED = "unconfirmed"
+
+
+class EventCreateResponse(EventDetailResponse):
+    """The answer to a create: the event envelope, plus what became of the
+    id this server asked the proxy to give the new event (issue #18)."""
+    requested_event_id: str | None = Field(
+        None,
+        description=(
+            "The id sent with this create for the new event. It is the "
+            "event's id only when event_id_state says so; read it together "
+            "with that field, never on its own."
+        ),
+    )
+    event_id_state: EventIdState | None = Field(
+        None,
+        description=(
+            "'created': the event in `event` carries requested_event_id. "
+            "'not_used': the create succeeded and the event in `event` does "
+            "not carry requested_event_id, so that id names nothing (an "
+            "api-proxy that drops the id of a create answers this way); use "
+            "event.id. 'unconfirmed': nothing in this answer shows an event "
+            "with requested_event_id."
+        ),
+    )
+    existing_event: dict[str, Any] | None = None
+
+
 class OperationOutcome(str, Enum):
     """What is actually known about one mutation.
 
@@ -1258,7 +1297,7 @@ async def list_events(
 
 @app.post(
     "/calendars/{calendar_id}/events",
-    response_model=EventDetailResponse,
+    response_model=EventCreateResponse,
     tags=["events"]
 )
 async def create_event(
@@ -1266,21 +1305,43 @@ async def create_event(
     event: EventCreateRequest,
     send_updates: str | None = None,
 ):
-    """Create a new event in a calendar."""
+    """Create a new event in a calendar.
+
+    The create is sent with an id for the new event, chosen here
+    (``new_event_id``), and the answer names it as ``requested_event_id``
+    (issue #18). An ``id`` in the request body is dropped as before
+    (``GOOGLE_READ_ONLY_EVENT_FIELDS``). Whether the event has the id is
+    read from the event that comes back, not assumed: see ``EventIdState``.
+    """
+    requested_id = new_event_id()
     try:
         client = get_calendar_client()
         # Convert Pydantic model to dict, excluding None values
         event_data = event.forwarded_data()
+        event_data["id"] = requested_id
 
         result = await client.create_event(
             calendar_id=calendar_id,
             event_data=event_data,
             send_updates=send_updates,
         )
-        return EventDetailResponse(success=True, event=result)
+        has_the_id = isinstance(result, dict) and result.get("id") == requested_id
+        return EventCreateResponse(
+            success=True,
+            event=result,
+            requested_event_id=requested_id,
+            event_id_state=EventIdState.CREATED if has_the_id else EventIdState.NOT_USED,
+        )
     except Exception as e:
         return error_response(
-            EventDetailResponse(success=False, event=None, error=format_proxy_error(e)), e
+            EventCreateResponse(
+                success=False,
+                event=None,
+                error=format_proxy_error(e),
+                requested_event_id=requested_id,
+                event_id_state=EventIdState.UNCONFIRMED,
+            ),
+            e,
         )
 
 

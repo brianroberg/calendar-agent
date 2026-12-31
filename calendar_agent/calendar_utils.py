@@ -1,5 +1,6 @@
 """Utility functions for calendar operations."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, get_args
 
@@ -380,3 +381,20 @@ def find_free_slots(
                 })
 
     return free_slots
+
+
+# ============================================================================
+# Event ids chosen before a create (issue #18)
+# ============================================================================
+
+
+def new_event_id() -> str:
+    """An id for an event that is about to be created.
+
+    Google lets the caller of events.insert choose the id: 5 to 1024
+    characters from 0-9 and a-v. It does not promise to notice a reused id
+    when the event is created, and recommends a UUID. This is a random
+    (version 4) UUID as 32 hexadecimal digits, which are all within that
+    alphabet, and nothing in it comes from the event.
+    """
+    return uuid.uuid4().hex

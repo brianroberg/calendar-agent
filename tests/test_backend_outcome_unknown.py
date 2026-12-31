@@ -65,6 +65,16 @@ SENT_BUT_UNANSWERED_DELETE = (
     "may yet take effect. Re-verify before acting"
 )
 
+# The keys of a single-event answer. A create's answer also says what became
+# of the id that was asked for (issue #18; tests/test_create_event_id.py).
+ENVELOPE_KEYS = {"success", "event", "error", "warnings"}
+CREATE_ONLY_KEYS = {"requested_event_id", "event_id_state", "existing_event"}
+
+
+def envelope_keys(write: str) -> set[str]:
+    return ENVELOPE_KEYS | (CREATE_ONLY_KEYS if write == "create" else set())
+
+
 EVENTS_PATH = "/calendars/primary/events"
 EVENT_PATH = f"{EVENTS_PATH}/e1"
 # Every route whose answer is one event: (method, path, body).
@@ -139,7 +149,7 @@ class TestSingleEventWrites:
         response = send(client_no_mocks, *EVENT_WRITES[write])
         assert response.status_code == 504
         data = response.json()
-        assert set(data) == {"success", "event", "error", "warnings"}
+        assert set(data) == envelope_keys(write)
         assert data["success"] is False
         assert data["event"] is None
         assert data["error"].startswith("Outcome unknown: ")
@@ -544,7 +554,7 @@ class TestSuccessStatusWithAnUnreadableBody:
         response = send(client_no_mocks, *EVENT_WRITES[write])
         assert response.status_code == 504
         data = response.json()
-        assert set(data) == {"success", "event", "error", "warnings"}
+        assert set(data) == envelope_keys(write)
         assert data["success"] is False
         assert data["event"] is None
         assert data["error"].startswith("Outcome unknown: The proxy answered 200")
