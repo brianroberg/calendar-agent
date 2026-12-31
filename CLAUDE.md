@@ -141,8 +141,8 @@ uv run pytest --cov=calendar_agent  # With coverage
   `ProxyError`), and for a write whose answer arrived and cannot be read
   (issue #19): httpx could not decode it (`UNDECODABLE_ANSWER_ERRORS`; when
   the status of that answer, which a response hook in `_send` keeps, is a
-  4xx or 5xx, the answer goes on to `_handle_response` under its status
-  instead), or it
+  4xx, or a 5xx other than 502, the answer goes on to `_handle_response`
+  under its status instead), or it
   is a 2xx whose body is not a JSON object (`_is_unreadable_success`; a 204
   to a delete has no body by design and is read as its claim of
   success). Catch the base class

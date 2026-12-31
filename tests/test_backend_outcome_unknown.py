@@ -829,15 +829,19 @@ class TestRealSocketUnreadableAnswer:
 
 
 # What each "not done" status from the proxy is answered with when its body
-# can be read (calendar_server.error_status_code).
+# can be read (calendar_server.error_status_code). 502 is not in the table: a
+# readable 502 is "failed" or "unknown" by what its body says, so the status
+# alone does not say which.
 ERROR_STATUSES = {400: 400, 401: 502, 403: 403, 404: 404, 409: 502, 410: 404,
-                  500: 502, 502: 502, 503: 502}
+                  500: 502, 503: 502}
 
 
 class TestRealSocketUndecodableErrorAnswer:
-    """The status line arrived and says the write was not made; only the body,
-    which words the reason, could not be decoded. The status keeps its meaning
-    (review of pull request #20, item 1)."""
+    """The status line arrived with a 4xx or 5xx, and the body could not be
+    decoded. The status keeps its meaning (review of pull request #20, item 1),
+    except a 502: the proxy sends 502 both for a request it did not send and,
+    with ``backend_outcome_unknown`` in the body, for one that may have reached
+    Google, so with the body lost a 502 is unknown (second review, item 1)."""
 
     @pytest.mark.parametrize("status", ERROR_STATUSES)
     @pytest.mark.parametrize("write", EVENT_WRITES)
@@ -865,14 +869,45 @@ class TestRealSocketUndecodableErrorAnswer:
         assert response.json()["outcome"] == "failed"
         assert [command for command, _ in undecodable_proxy.received] == ["DELETE"]
 
-    def test_a_delete_answered_502_with_the_event_still_present_is_failed(
+    def test_a_delete_answered_500_with_the_event_still_present_is_failed(
         self, client_no_mocks, undecodable_proxy
     ):
-        undecodable_proxy.write_status = 502
+        undecodable_proxy.write_status = 500
         response = send(client_no_mocks, "DELETE", EVENT_PATH)
         assert response.status_code == 502
         assert response.json()["outcome"] == "failed"
         assert [command for command, _ in undecodable_proxy.received] == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_answered_502_is_unknown(
+        self, client_no_mocks, undecodable_proxy, write
+    ):
+        undecodable_proxy.write_status = 502
+        method, path, body = EVENT_WRITES[write]
+        response = send(client_no_mocks, method, path, body)
+        assert response.status_code == 504
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"].startswith("Outcome unknown: ")
+        assert "could not be decoded" in data["error"]
+        assert [command for command, _ in undecodable_proxy.received] == [method]
+
+    def test_a_delete_answered_502_with_the_event_still_present_is_unknown(
+        self, client_no_mocks, undecodable_proxy
+    ):
+        undecodable_proxy.write_status = 502
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert [command for command, _ in undecodable_proxy.received] == ["DELETE", "GET"]
+
+    def test_a_bulk_run_stops_at_an_item_answered_502(self, client_no_mocks, undecodable_proxy):
+        undecodable_proxy.write_status = 502
+        operations = [BULK_OPS["update"], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        assert [r["outcome"] for r in response.json()["results"]] == ["unknown", "not_attempted"]
+        assert [command for command, _ in undecodable_proxy.received] == ["PUT"]
 
     def test_a_bulk_run_goes_on_after_a_rejection(self, client_no_mocks, undecodable_proxy):
         undecodable_proxy.write_status = 403

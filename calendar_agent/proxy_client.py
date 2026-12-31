@@ -130,8 +130,8 @@ DROPPED_CONNECTION_ERRORS = (
 # An answer arrived, so the write was sent, but its body could not be decoded
 # (a Content-Encoding the bytes do not match, for example). Kept apart from the
 # errors above because the message for those speaks of a broken connection
-# (issue #19). When the status of that answer is a 4xx or 5xx, the status keeps
-# its meaning instead: see _send.
+# (issue #19). When the status of that answer is a 4xx, or a 5xx other than
+# 502, the status keeps its meaning instead: see _send.
 UNDECODABLE_ANSWER_ERRORS = (httpx.DecodingError,)
 
 
@@ -246,8 +246,9 @@ class CalendarProxyClient:
         breaks under a write is the same case one step nearer, and is treated
         the same way; so is an answer to a write that cannot be decoded, and a
         2xx answer to a write whose body is not a JSON object. An undecodable
-        answer whose status is a 4xx or 5xx is returned under that status, to
-        be handled as any other answer with that status is.
+        answer whose status is a 4xx, or a 5xx other than 502, is returned
+        under that status, to be handled as any other answer with that status
+        is.
         """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
@@ -294,15 +295,19 @@ class CalendarProxyClient:
                     "resource before retrying."
                 ) from e
             if method != "get" and isinstance(e, UNDECODABLE_ANSWER_ERRORS):
-                if not (statuses and statuses[-1] >= 400):
+                if not (statuses and statuses[-1] >= 400 and statuses[-1] != 502):
                     raise ProxyOutcomeUnknownError(
                         "The proxy answered, but its answer could not be decoded "
                         f"({type(e).__name__}); the write was sent and may have been "
                         "applied. Verify by re-reading the resource before retrying."
                     ) from e
-                # A 4xx or 5xx says the write was not made, and that much did
-                # arrive: only the body, which words the reason, is lost. The
-                # status goes on to _handle_response with a body that says so.
+                # A 4xx, or a 5xx other than 502, keeps the meaning it has with
+                # any other body: the status did arrive, and goes on to
+                # _handle_response with a body that says the real one was
+                # lost. A 502 is raised as unknown above, because the body is
+                # what tells a 502 for a request that was not sent from one
+                # for a request that may have reached Google
+                # (BACKEND_OUTCOME_UNKNOWN).
                 response = httpx.Response(
                     statuses[-1],
                     json={

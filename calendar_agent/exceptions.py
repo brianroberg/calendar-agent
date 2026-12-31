@@ -54,7 +54,7 @@ class ProxyOutcomeUnknownError(ProxyError):
     complete answer came back), or when the connection to the proxy breaks
     under a write (issue #13), or when the proxy's answer to a write arrived
     and could not be read: it could not be decoded (and its status was not a
-    4xx or 5xx, which keep their own meaning), or it was a 2xx whose body is
+    4xx, or a 5xx other than 502, which keep their own meaning), or it was a 2xx whose body is
     not a JSON object (issue #19). Callers must verify by re-reading the
     resource, not assume failure.
 
