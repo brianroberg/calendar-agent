@@ -745,6 +745,26 @@ class TestWhatIsSaidOfAnEventUnderTheCallersId:
         assert "may be under another id" not in data["error"]
         assert "not known" not in data["error"]
 
+    @pytest.mark.parametrize("ending", ["!", "?"])
+    @pytest.mark.parametrize("before", ["confirmed", "cancelled"])
+    def test_a_message_that_ends_its_own_sentence_gets_no_second_full_stop(
+        self, client_no_mocks, proxy, ending, before
+    ):
+        """A message ending in "!" or "?" has ended its sentence, as one
+        ending in a full stop has: one space follows, and no full stop
+        (second review of pull request #22, item 6)."""
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": before, "summary": "Older"}
+        proxy.create_applies = False
+        proxy.create_answer = (
+            500, {"error": "backend_error", "message": f"Made-up failure{ending}"}
+        )
+        error = create(client_no_mocks, event_id="0a1v9").json()["error"]
+        was = error_of_an_update(client_no_mocks, proxy)
+        assert was.endswith(ending)
+        added = EXISTS_SENTENCE if before == "confirmed" else "The requested id belongs"
+        assert error.startswith(f"{was} {added}")
+        assert f"{ending}." not in error
+
     @pytest.mark.parametrize("answer", [*NO_ANSWER, *NOT_SENT_ANSWERS])
     @pytest.mark.parametrize("before", ["confirmed", "cancelled"])
     def test_the_added_sentence_is_set_off_from_the_proxys_message(
