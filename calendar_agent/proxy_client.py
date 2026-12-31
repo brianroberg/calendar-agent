@@ -177,6 +177,23 @@ class CalendarProxyClient:
             return False
         return isinstance(data, dict) and data.get("error") == BACKEND_OUTCOME_UNKNOWN
 
+    def _is_unreadable_success(self, method: str, response: httpx.Response) -> bool:
+        """Whether a write was answered 2xx with a body that is not a JSON object.
+
+        The status says the write was made, so this is not a failure; the body
+        that would say what was made cannot be used (issue #19). A 204 to a
+        delete has no body by design and is not one of these.
+        """
+        if not response.is_success:
+            return False
+        if method == "delete" and response.status_code == 204:
+            return False
+        try:
+            data = response.json()
+        except ValueError:
+            return True
+        return not isinstance(data, dict)
+
     def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle response and raise appropriate exceptions for errors."""
         if response.status_code == 401:
@@ -226,7 +243,8 @@ class CalendarProxyClient:
         so that it covers every write; a read that gets the same answer changed
         nothing and stays an ordinary upstream failure. A connection that
         breaks under a write is the same case one step nearer, and is treated
-        the same way; so is an answer to a write that cannot be decoded.
+        the same way; so is an answer to a write that cannot be decoded, and a
+        2xx answer to a write whose body is not a JSON object.
         """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
@@ -276,6 +294,12 @@ class CalendarProxyClient:
             )
             raise ProxyOutcomeUnknownError(
                 f"{message}. Verify by re-reading the resource before retrying."
+            )
+        if method != "get" and self._is_unreadable_success(method, response):
+            raise ProxyOutcomeUnknownError(
+                f"The proxy answered {response.status_code}, but the body of its "
+                "answer could not be read as a JSON object; the write was probably "
+                "applied. Verify by re-reading the resource before retrying."
             )
         return response
 

@@ -495,11 +495,140 @@ def test_an_undecodable_answer_is_not_called_a_broken_connection(client_no_mocks
     assert "connection" not in error
 
 
+# Bodies of a 2xx that are not the JSON object a write is answered with.
+UNREADABLE_BODIES = [
+    pytest.param(b"OK", id="not-json"),
+    pytest.param(b"", id="empty"),
+    pytest.param(b"<html>Done</html>", id="html"),
+    pytest.param(b"\xff\xfe", id="not-text"),
+    pytest.param(b"[]", id="json-list"),
+    pytest.param(b'"done"', id="json-string"),
+    pytest.param(b"null", id="json-null"),
+    pytest.param(b"7", id="json-number"),
+]
+
+
+class TestSuccessStatusWithAnUnreadableBody:
+    """The proxy answered a write 2xx, which says the write was made, but the
+    body is not a JSON object. That is not a failure (issue #19)."""
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write_is_unknown_and_sent_once(
+        self, client_no_mocks, proxy, write, body
+    ):
+        proxy.write = (200, body)
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 504
+        data = response.json()
+        assert set(data) == {"success", "event", "error", "warnings"}
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["error"].startswith("Outcome unknown: The proxy answered 200")
+        assert "before retrying" in data["error"]
+        assert len(proxy.sent) == 1
+
+    @pytest.mark.parametrize("status", [201, 202, 204])
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_any_other_2xx_is_treated_the_same(self, client_no_mocks, proxy, write, status):
+        proxy.write = (status, b"")
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 504
+        assert response.json()["error"].startswith(f"Outcome unknown: The proxy answered {status}")
+        assert len(proxy.sent) == 1
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    def test_delete_with_the_event_still_present_is_unknown(self, client_no_mocks, proxy, body):
+        proxy.write = (200, body)
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        data = response.json()
+        assert data["outcome"] == "unknown"
+        assert data["error"].startswith("Outcome unknown: ")
+        assert proxy.sent == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    def test_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy, body):
+        proxy.write = (200, body)
+        proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 200
+        assert response.json()["outcome"] == "succeeded"
+        assert proxy.sent == ["DELETE", "GET"]
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("operation", BULK_OPS)
+    def test_bulk_item_is_unknown_and_stops_the_batch(
+        self, client_no_mocks, proxy, operation, body
+    ):
+        proxy.write = (200, body)
+        operations = [BULK_OPS[operation], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        data = response.json()
+        assert [r["outcome"] for r in data["results"]] == ["unknown", "not_attempted"]
+        assert data["error_count"] == 0
+        assert len(proxy.writes) == 1
+
+
+class TestAnswersThisLeavesAlone:
+    """What the unreadable-2xx rule must not catch."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_a_2xx_with_a_json_object_is_success(self, client_no_mocks, proxy, write):
+        proxy.write = (200, EVENT)
+        response = send(client_no_mocks, *EVENT_WRITES[write])
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+        assert response.json()["event"] == EVENT
+
+    def test_a_204_to_a_delete_is_a_claim_of_success(self, client_no_mocks, proxy):
+        """204 is what a delete is answered with. The event is still there, so
+        the claim is contradicted: failed, as before, not unknown."""
+        proxy.write = (204, b"")
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 502
+        data = response.json()
+        assert data["outcome"] == "failed"
+        assert data["message"] == (
+            "Proxy reported the deletion complete, but the event is still present"
+        )
+
+    def test_a_204_to_a_delete_with_the_event_gone_is_success(self, client_no_mocks, proxy):
+        proxy.write = (204, b"")
+        proxy.read = (404, {"error": "backend_error", "message": "Not Found"})
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 200
+        assert response.json()["message"] == "Event deleted successfully"
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES)
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 500, 502, 503])
+    def test_an_error_status_keeps_its_meaning(self, client_no_mocks, proxy, status, body):
+        proxy.write = (status, body)
+        response = send(client_no_mocks, *EVENT_WRITES["create"])
+        assert response.status_code != 504
+        assert response.json()["success"] is False
+        assert "Outcome unknown" not in response.json()["error"]
+
+    @pytest.mark.parametrize("body", UNREADABLE_BODIES[:4])
+    @pytest.mark.parametrize("path", ["/calendars", "/calendars/primary", EVENTS_PATH, EVENT_PATH])
+    def test_a_read_is_not_reported_as_unknown(self, client_no_mocks, proxy, path, body):
+        """A read changed nothing; this change leaves its answer as it was."""
+        proxy.read = (200, body)
+        response = send(client_no_mocks, "GET", path)
+        assert response.status_code == 500
+        assert response.json()["success"] is False
+        assert "Outcome unknown" not in response.json()["error"]
+
 # What a loopback proxy can answer a write with that cannot be read:
 # (extra headers, body).
 UNREADABLE_ANSWERS = {
     # httpx raises DecodingError while reading it.
     "undecodable": ({"Content-Encoding": "gzip"}, b"this is not gzip"),
+    # Read without error, and then not the JSON object a write is answered with.
+    "not-json": ({}, b"OK"),
+    "empty": ({}, b""),
+    "json-list": ({"Content-Type": "application/json"}, b"[]"),
 }
 
 
