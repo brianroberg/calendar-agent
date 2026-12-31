@@ -640,6 +640,25 @@ class TestAnswersThisLeavesAlone:
         assert response.json()["success"] is True
         assert response.json()["event"] == EVENT
 
+    @pytest.mark.parametrize(
+        "body", [{}, {"success": True}, EVENT], ids=["empty-object", "success", "event"]
+    )
+    @pytest.mark.parametrize("status", [200, 202])
+    def test_a_2xx_with_a_json_object_to_a_delete_is_a_claim_of_success(
+        self, client_no_mocks, proxy, status, body
+    ):
+        """The README's delete table: "success | still present | 502 | failed"
+        (review of pull request #20, item 7)."""
+        proxy.write = (status, body)
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 502
+        data = response.json()
+        assert data["outcome"] == "failed"
+        assert data["message"] == (
+            "Proxy reported the deletion complete, but the event is still present"
+        )
+        assert proxy.sent == ["DELETE", "GET"]
+
     def test_a_204_to_a_delete_is_a_claim_of_success(self, client_no_mocks, proxy):
         """204 is what a delete is answered with. The event is still there, so
         the claim is contradicted: failed, as before, not unknown."""
