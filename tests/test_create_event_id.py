@@ -251,15 +251,22 @@ class TestTheAnswerNamesTheId:
             pytest.param((401, {"error": "auth_error", "message": "Invalid API key"}), id="401"),
             pytest.param((404, NOT_FOUND), id="404"),
             pytest.param((422, {"error": "proxy_error", "message": "bad id"}), id="422"),
+            pytest.param((429, {"error": "proxy_error", "message": "slow down"}), id="429"),
             pytest.param(httpx.ConnectError, id="could-not-connect"),
         ],
     )
+    @pytest.mark.parametrize("named_by_caller", [False, True])
     def test_a_refused_create_names_the_id_and_claims_nothing_for_it(
-        self, client_no_mocks, proxy, answer
+        self, client_no_mocks, proxy, answer, named_by_caller
     ):
+        """The same under an id the caller named, where an event is already
+        under the id: no read is made, so it is not shown (review of pull
+        request #22, item 9)."""
+        if named_by_caller:
+            proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
         proxy.create_applies = False
         proxy.create_answer = answer
-        response = create(client_no_mocks)
+        response = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {}))
         assert response.status_code in (400, 403, 404, 502)
         data = response.json()
         assert set(data) == CREATE_KEYS
