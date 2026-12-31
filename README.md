@@ -628,9 +628,12 @@ random ids collided). So the event is very probably on the calendar under
 the one an unknown create gets: `504`, `"unconfirmed"`, and an `error`
 that starts `Outcome unknown:` and says this. Look the event up, by that
 id and in a list or search, before creating it again. With an id from
-`event_id` the same proxy answer is a `409` with `"unconfirmed"`: the
-proxy refused this request, and the read did not show an event under the
-id.
+`event_id` the same proxy answer is a `409` with `"unconfirmed"`. That is
+not "nothing is there": a `409` to a create that carries an id is how an id
+already in use is refused, so something may hold the id. The `error` says
+so, says whether the read failed or answered that nothing is under the id,
+and ends with the same advice: look the event up, by that id and in a list
+or search, before creating it again.
 
 **Sending a create again under the same id protects against a second event
 only behind a proxy that passes ids on, and a failed answer does not show
@@ -643,8 +646,12 @@ reached Google and `"not_used"` when the proxy dropped it.
   with `?event_id=` set to that answer's `requested_event_id`. Google
   refuses the second create if the first one made the event: the answer is
   `409` with `"exists"` and the event in `existing_event` (or `"deleted"`,
-  if the event has been deleted since). If the first one made nothing, the
-  event is created now, under that id: `200`, `"created"`.
+  if the event has been deleted since). When the read after that `409`
+  fails, the answer is `409` with `"unconfirmed"`: something may hold the id
+  (very probably the first create's event), so look the event up, by that
+  id and in a list or search, and do not create it a third time on the
+  strength of that answer. If the first one made nothing, the event is
+  created now, under that id: `200`, `"created"`.
 - **Otherwise, do not send it again.** The rule of the `504` row stands:
   look the event up in a list or search, and create it again only when it
   is not there. Behind a proxy that drops ids, a create sent again makes a

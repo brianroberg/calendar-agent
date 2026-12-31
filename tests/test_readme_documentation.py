@@ -529,3 +529,18 @@ def test_smaller_statements_say_no_more_than_the_code_does(subtests):
     with subtests.test("api-proxy checks the id from its pull request #41 on: CLAUDE.md"):
         claude_md = " ".join(CLAUDE_MD_PATH.read_text().split())
         assert "which api-proxy enforces too from its pull request #41 on" in claude_md
+
+
+def test_sending_again_names_the_409_whose_read_shows_no_event(subtests):
+    """A create sent again under the id of an earlier answer can end in a 409
+    with "unconfirmed" when the read fails. The README lists that outcome
+    with the others, and says what to do (second review of pull request #22,
+    item 1)."""
+    section = " ".join(_readme_create_section().split())
+    again = section[section.index("- **Where a successful create has already answered"):]
+    again = again[:again.index("- **Otherwise, do not send it again.**")]
+    with subtests.test("the outcome is listed"):
+        assert '`409` with `"unconfirmed"`' in again
+    with subtests.test("it is not to be read as nothing there"):
+        assert "something may hold the id" in again
+        assert "look the event up" in again

@@ -243,7 +243,9 @@ uv run pytest --cov=calendar_agent  # With coverage
   deleted event), the route reads the event once by the id
   (`read_event_by_requested_id`). That returns `EXISTS` or `DELETED` when the
   read shows an event carrying the id with a status Google documents, and
-  `UNCONFIRMED` for everything else. `UNCONFIRMED` after a lost answer or a
+  `UNCONFIRMED` for everything else (with a sentence saying whether the read
+  answered not found or failed, which only chooses words in a 409 or 504
+  error). `UNCONFIRMED` after a lost answer or a
   5xx leaves the answer as it was (504 or 502): not finding the event is not
   evidence that the create failed, because it may still be approved and a
   proxy that drops ids has the event under another id. Do not turn it into

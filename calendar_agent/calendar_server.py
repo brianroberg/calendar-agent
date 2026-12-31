@@ -1047,9 +1047,19 @@ def followed_by(error: str, sentence: str) -> str:
 LIVE_EVENT_STATUSES = frozenset({"confirmed", "tentative"})
 
 
+# What an error says about a read by the requested id that showed no event.
+# A read that failed is not worded as one that found nothing (second review
+# of pull request #22, item 1).
+READ_ANSWERED_NOT_FOUND = "The read of the event by that id answered that nothing is under it."
+READ_FAILED = (
+    "The read of the event by that id failed or gave no usable answer, so it "
+    "shows nothing about what is under the id."
+)
+
+
 async def read_event_by_requested_id(
     client, calendar_id: str, requested_id: str
-) -> tuple[EventIdState, dict[str, Any] | None]:
+) -> tuple[EventIdState, dict[str, Any] | None, str]:
     """Read the event a create was sent under ``requested_id`` for.
 
     ``EXISTS`` or ``DELETED``, with the event, only when the read returns an
@@ -1058,19 +1068,25 @@ async def read_event_by_requested_id(
     no event with the id was shown. That is not evidence that the create
     failed. The create may still be waiting for approval, and an api-proxy
     that drops the id of a create has the event under another id.
+
+    The third value is a sentence for an error text about an ``UNCONFIRMED``
+    read: whether it answered not found, or failed or gave nothing usable.
+    It chooses words only; no status and no field is decided from it.
     """
     try:
         found = await client.get_event(calendar_id, requested_id)
+    except ProxyNotFoundError:
+        return EventIdState.UNCONFIRMED, None, READ_ANSWERED_NOT_FOUND
     except Exception:
-        return EventIdState.UNCONFIRMED, None
+        return EventIdState.UNCONFIRMED, None, READ_FAILED
     if not isinstance(found, dict) or found.get("id") != requested_id:
-        return EventIdState.UNCONFIRMED, None
+        return EventIdState.UNCONFIRMED, None, READ_FAILED
     status = found.get("status")
     if status == "cancelled":
-        return EventIdState.DELETED, found
+        return EventIdState.DELETED, found, READ_FAILED
     if isinstance(status, str) and status in LIVE_EVENT_STATUSES:
-        return EventIdState.EXISTS, found
-    return EventIdState.UNCONFIRMED, None
+        return EventIdState.EXISTS, found, READ_FAILED
+    return EventIdState.UNCONFIRMED, None, READ_FAILED
 
 
 async def verified_delete(
@@ -1477,7 +1493,7 @@ async def create_event(
         )
     except Exception as e:
         error = format_proxy_error(e)
-        state, found = EventIdState.UNCONFIRMED, None
+        state, found, about_the_read = EventIdState.UNCONFIRMED, None, READ_FAILED
         # A 409 is Google refusing the create because the id is in use, by an
         # event that may since have been deleted.
         id_in_use = isinstance(e, ProxyRequestError) and e.status_code == 409
@@ -1487,7 +1503,9 @@ async def create_event(
         if client is not None and (
             id_in_use or isinstance(e, ProxyOutcomeUnknownError | ProxyServerError)
         ):
-            state, found = await read_event_by_requested_id(client, calendar_id, requested_id)
+            state, found, about_the_read = await read_event_by_requested_id(
+                client, calendar_id, requested_id
+            )
         if state is EventIdState.EXISTS and event_id is None:
             # The id was made here for this create and sent once, so the
             # event under it is this create's.
@@ -1527,8 +1545,12 @@ async def create_event(
                 ).model_dump(),
             )
         if id_in_use:
-            # The proxy's words and what the read showed, and no cause: a
-            # proxy that drops ids never showed Google the id.
+            # The proxy's words and what the read showed. That the id is in
+            # use is not stated as a fact: a proxy that drops ids never
+            # showed Google the id. When the read showed no event, the error
+            # still says what a 409 to a create with an id usually is, so
+            # that it is not read as "nothing is there": a create sent again
+            # under the id of an earlier answer ends here when the read fails.
             error = f"The proxy answered 409 to this create ({e}). " + {
                 EventIdState.EXISTS: (
                     "An event is on the calendar under the requested id and is "
@@ -1539,8 +1561,10 @@ async def create_event(
                     "existing_event."
                 ),
                 EventIdState.UNCONFIRMED: (
-                    "A read of the event by the requested id did not show an "
-                    "event."
+                    "For a create that carries an id, a 409 is how an id already "
+                    "in use is refused, so something may hold the requested id. "
+                    f"{about_the_read} Look the event up, by that id and in a "
+                    "list or search, before creating it again."
                 ),
             }[state]
         elif state is EventIdState.EXISTS:

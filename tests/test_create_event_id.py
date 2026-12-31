@@ -851,7 +851,30 @@ def answer_normally(proxy: StandInProxy) -> None:
 
 
 # Reads after a 409 that show neither an event under the id nor a deleted one.
-READS_THAT_SHOW_NOTHING = [pytest.param((404, NOT_FOUND), id="not-found"), *UNREADABLE_READS]
+# The first two answer that nothing is under the id; the rest failed or gave
+# nothing usable.
+READS_THAT_ANSWER_NOT_FOUND = [(404, NOT_FOUND), (410, {"error": "backend_error", "message": "Gone"})]
+READS_THAT_SHOW_NOTHING = [
+    pytest.param(READS_THAT_ANSWER_NOT_FOUND[0], id="not-found"),
+    pytest.param(READS_THAT_ANSWER_NOT_FOUND[1], id="gone"),
+    *UNREADABLE_READS,
+]
+# What a 409 answer says about the read (second review of pull request #22,
+# item 1): a read that failed is not worded as one that found nothing.
+READ_ANSWERED_NOT_FOUND = "The read of the event by that id answered that nothing is under it."
+READ_FAILED = (
+    "The read of the event by that id failed or gave no usable answer, so it "
+    "shows nothing about what is under the id."
+)
+MAY_HOLD_THE_ID = (
+    "For a create that carries an id, a 409 is how an id already in use is "
+    "refused, so something may hold the requested id."
+)
+LOOK_IT_UP = "Look the event up, by that id and in a list or search, before creating it again."
+
+
+def read_sentence(read) -> str:
+    return READ_ANSWERED_NOT_FOUND if read in READS_THAT_ANSWER_NOT_FOUND else READ_FAILED
 
 IN_USE_ANSWERS = [
     pytest.param(ID_IN_USE, id="googles-409"),
@@ -988,17 +1011,20 @@ class TestAnIdAlreadyInUse:
         assert data["event"] is None
         assert data["event_id_state"] == "unconfirmed"
         assert data["existing_event"] is None
+        # This is where a create sent again under the id of an earlier answer
+        # ends when the read fails: the event is there. The words must not
+        # read as "nothing is there" (second review, item 1).
         assert data["error"] == (
             "The proxy answered 409 to this create (The requested identifier "
-            "already exists.). A read of the event by the requested id did not "
-            "show an event."
+            f"already exists.). {MAY_HOLD_THE_ID} {read_sentence(read)} {LOOK_IT_UP}"
         )
 
     def test_the_words_claim_only_what_the_proxy_said(self, client_no_mocks, older_proxy):
         """A proxy that drops ids never showed Google the id, so a 409 from
         it is not Google saying the id is in use. The answer repeats the
-        proxy's words and the result of the read, and adds no cause (review
-        of pull request #22, item 10)."""
+        proxy's words, says what a 409 to a create with an id usually is and
+        what the read answered, and does not state as a fact that the id is
+        held (review of pull request #22, item 10; second review, item 1)."""
         older_proxy.create_applies = False
         older_proxy.create_answer = (409, {"error": "backend_error", "message": "Conflict"})
         response = create(client_no_mocks, event_id="0a1v9")
@@ -1006,11 +1032,15 @@ class TestAnIdAlreadyInUse:
         data = response.json()
         assert data["event_id_state"] == "unconfirmed"
         assert data["error"] == (
-            "The proxy answered 409 to this create (Conflict). A read of the "
-            "event by the requested id did not show an event."
+            "The proxy answered 409 to this create (Conflict). For a create that "
+            "carries an id, a 409 is how an id already in use is refused, so "
+            "something may hold the requested id. The read of the event by that "
+            "id answered that nothing is under it. Look the event up, by that id "
+            "and in a list or search, before creating it again."
         )
-        assert "in use" not in data["error"]
-        assert "holds" not in data["error"]
+        assert "Event id already in use" not in data["error"]
+        assert "what holds the id" not in data["error"]
+        assert "is on the calendar" not in data["error"]
 
     @pytest.mark.parametrize("named_by_caller", [True, False])
     def test_the_words_for_a_deleted_event(
