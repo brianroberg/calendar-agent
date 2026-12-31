@@ -64,6 +64,7 @@ from .exceptions import (
     ProxyNotFoundError,
     ProxyOutcomeUnknownError,
     ProxyRequestError,
+    ProxyServerError,
     ProxyTimeoutError,
     RsvpCalendarRefusedError,
 )
@@ -770,6 +771,8 @@ class EventIdState(str, Enum):
     """
     CREATED = "created"
     NOT_USED = "not_used"
+    EXISTS = "exists"
+    DELETED = "deleted"
     UNCONFIRMED = "unconfirmed"
 
 
@@ -966,6 +969,37 @@ async def event_presence(client, calendar_id: str, event_id: str) -> str:
     if status is None:
         return "inconclusive"
     return "gone" if status == "cancelled" else "present"
+
+
+# The statuses Google gives an event that is on the calendar. `cancelled` is a
+# deleted event, which a read by id goes on returning for a while.
+LIVE_EVENT_STATUSES = frozenset({"confirmed", "tentative"})
+
+
+async def read_event_by_requested_id(
+    client, calendar_id: str, requested_id: str
+) -> tuple[EventIdState, dict[str, Any] | None]:
+    """Read the event a create was sent under ``requested_id`` for.
+
+    ``EXISTS`` or ``DELETED``, with the event, only when the read returns an
+    event that carries the id and a status Google documents. Everything else
+    (not found, a failed read, an answer without the id) is ``UNCONFIRMED``:
+    no event with the id was shown. That is not evidence that the create
+    failed. The create may still be waiting for approval, and an api-proxy
+    that drops the id of a create has the event under another id.
+    """
+    try:
+        found = await client.get_event(calendar_id, requested_id)
+    except Exception:
+        return EventIdState.UNCONFIRMED, None
+    if not isinstance(found, dict) or found.get("id") != requested_id:
+        return EventIdState.UNCONFIRMED, None
+    status = found.get("status")
+    if status == "cancelled":
+        return EventIdState.DELETED, found
+    if isinstance(status, str) and status in LIVE_EVENT_STATUSES:
+        return EventIdState.EXISTS, found
+    return EventIdState.UNCONFIRMED, None
 
 
 async def verified_delete(
@@ -1351,6 +1385,7 @@ async def create_event(
     read from the event that comes back, not assumed: see ``EventIdState``.
     """
     requested_id = event_id if event_id is not None else new_event_id()
+    client = None
     try:
         client = get_calendar_client()
         # Convert Pydantic model to dict, excluding None values
@@ -1370,13 +1405,43 @@ async def create_event(
             event_id_state=EventIdState.CREATED if has_the_id else EventIdState.NOT_USED,
         )
     except Exception as e:
+        error = format_proxy_error(e)
+        state, found = EventIdState.UNCONFIRMED, None
+        # The create was sent and its answer does not say what became of it:
+        # lost or unreadable, or a 5xx, which Google can send after making
+        # the event. One read by the id says more.
+        if client is not None and isinstance(e, ProxyOutcomeUnknownError | ProxyServerError):
+            state, found = await read_event_by_requested_id(client, calendar_id, requested_id)
+        if state is EventIdState.EXISTS and event_id is None:
+            # The id was made here for this create and sent once, so the
+            # event under it is this create's.
+            return EventCreateResponse(
+                success=True,
+                event=found,
+                requested_event_id=requested_id,
+                event_id_state=EventIdState.CREATED,
+                warnings=[
+                    f"The proxy's answer to this create did not confirm it ({error}). "
+                    "The event was read back under the id this server chose for "
+                    "it, so it was created."
+                ],
+            )
+        if state is EventIdState.EXISTS:
+            error += (
+                " An event with the requested id is on the calendar and is shown "
+                "in existing_event; whether this request or an earlier one made "
+                "it is not known."
+            )
+        elif state is EventIdState.DELETED:
+            error += " The requested id belongs to a deleted event, shown in existing_event."
         return error_response(
             EventCreateResponse(
                 success=False,
                 event=None,
-                error=format_proxy_error(e),
+                error=error,
                 requested_event_id=requested_id,
-                event_id_state=EventIdState.UNCONFIRMED,
+                event_id_state=state,
+                existing_event=found,
             ),
             e,
         )

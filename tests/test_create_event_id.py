@@ -112,6 +112,8 @@ class StandInProxy:
         if isinstance(answer, type):
             raise answer("made-up transport failure")
         status, content = answer
+        if isinstance(content, bytes):
+            return httpx.Response(status, content=content)
         return httpx.Response(status, content=json.dumps(content))
 
     def _create(self, body: dict) -> tuple[int, object] | None:
@@ -398,3 +400,202 @@ class TestTheCallerNamesTheId:
         response = client.request(method, path, json=body, params={"event_id": "0a1v9"})
         assert response.status_code == 422
         assert response.json()["detail"][0]["loc"] == ["query", "event_id"]
+
+
+# Answers to a create that leave it unknown whether the event was made (504).
+LOST_ANSWERS = [
+    pytest.param(httpx.ReadError, id="connection-dropped"),
+    pytest.param(httpx.ReadTimeout, id="timed-out"),
+    pytest.param((502, OUTCOME_UNKNOWN), id="backend-outcome-unknown"),
+    pytest.param(httpx.DecodingError, id="undecodable"),
+    pytest.param((200, b"OK"), id="2xx-not-json"),
+]
+# A 5xx answer: reported as failed (502), though Google can have made the
+# event before it failed.
+SERVER_ERRORS = [
+    pytest.param((500, GOOGLE_FAILED), id="google-500"),
+    pytest.param((503, GOOGLE_FAILED), id="google-503"),
+    pytest.param(
+        (502, {"error": "backend_error", "message": "the request was not sent"}),
+        id="proxy-502",
+    ),
+]
+NO_ANSWER = LOST_ANSWERS + SERVER_ERRORS
+# Reads that do not show an event with the id.
+UNREADABLE_READS = [
+    pytest.param(httpx.ReadTimeout, id="timed-out"),
+    pytest.param(httpx.ConnectError, id="could-not-connect"),
+    pytest.param((502, OUTCOME_UNKNOWN), id="502"),
+    pytest.param((500, GOOGLE_FAILED), id="500"),
+    pytest.param((403, REJECTED), id="403"),
+    pytest.param((200, b"OK"), id="not-json"),
+    pytest.param((200, []), id="json-list"),
+    pytest.param((200, None), id="json-null"),
+    pytest.param((200, {"id": "someoneelse01", "status": "confirmed"}), id="another-id"),
+    pytest.param((200, {"status": "confirmed"}), id="no-id"),
+    pytest.param((200, {"id": "0a1v9"}), id="no-status"),
+    pytest.param((200, {"id": "0a1v9", "status": None}), id="null-status"),
+    pytest.param((200, {"id": "0a1v9", "status": 7}), id="status-not-text"),
+    pytest.param((200, {"id": "0a1v9", "status": "somethingnew"}), id="status-not-googles"),
+    pytest.param((200, {"id": "0a1v9", "status": []}), id="status-a-list"),
+]
+
+
+def expected_status(answer) -> int:
+    return 502 if answer in [p.values[0] for p in SERVER_ERRORS] else 504
+
+
+def error_of_an_update(client, proxy) -> str:
+    """The ``error`` an update gets for the answer the stand-in is set to
+    give: the sentence a create got for it before this change."""
+    response = client.put(f"{EVENTS_PATH}/e1", json=BODY)
+    return response.json()["error"]
+
+
+class TestAfterNoUsableAnswerTheEventIsReadByItsId:
+    """The create went out under an id of this server's choosing, so an event
+    read back under that id is the one this create made."""
+
+    @pytest.mark.parametrize("answer", NO_ANSWER)
+    def test_found_it_is_reported_as_created(self, client_no_mocks, proxy, answer):
+        proxy.create_answer = answer
+        response = create(client_no_mocks)
+        (sent_id,) = proxy.sent_ids
+        assert proxy.methods == ["POST", "GET"]
+        assert proxy.requests[1][1] == f"/calendar/v3/calendars/primary/events/{sent_id}"
+        assert response.status_code == 200
+        data = response.json()
+        assert set(data) == CREATE_KEYS
+        assert data["success"] is True
+        assert data["error"] is None
+        assert data["event"] == proxy.events[sent_id]
+        assert data["event"]["id"] == data["requested_event_id"] == sent_id
+        assert data["event_id_state"] == "created"
+        assert data["existing_event"] is None
+        (warning,) = data["warnings"]
+        assert "read back" in warning
+        assert len(proxy.events) == 1
+
+    @pytest.mark.parametrize("answer", NO_ANSWER)
+    def test_not_found_the_answer_is_what_it_was(self, client_no_mocks, proxy, answer):
+        """Not finding it proves nothing: the create may yet be approved, or
+        the proxy may have dropped the id. The answer stays as it was."""
+        proxy.create_applies = False
+        proxy.create_answer = answer
+        response = create(client_no_mocks)
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == expected_status(answer)
+        data = response.json()
+        assert set(data) == CREATE_KEYS
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["requested_event_id"] == proxy.sent_ids[0]
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["existing_event"] is None
+        assert data["warnings"] == []
+        assert data["error"] == error_of_an_update(client_no_mocks, proxy)
+
+    @pytest.mark.parametrize("read", UNREADABLE_READS)
+    @pytest.mark.parametrize("answer", [httpx.ReadError, (500, GOOGLE_FAILED)])
+    def test_a_read_that_does_not_show_the_event_changes_nothing(
+        self, client_no_mocks, proxy, answer, read
+    ):
+        """The event is there, but the read does not show an event with the
+        id and a status, so nothing is claimed."""
+        proxy.create_answer = answer
+        proxy.read_answer = read
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == expected_status(answer)
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["existing_event"] is None
+        assert data["error"] == error_of_an_update(client_no_mocks, proxy)
+
+    @pytest.mark.parametrize("answer", NO_ANSWER)
+    def test_the_create_itself_is_sent_once(self, client_no_mocks, proxy, answer):
+        proxy.create_answer = answer
+        create(client_no_mocks)
+        assert proxy.methods.count("POST") == 1
+
+
+class TestAfterNoUsableAnswerToACreateUnderTheCallersId:
+    """An event found under an id the caller named may be from an earlier
+    send, so it is shown, and this create is not reported as having made it."""
+
+    @pytest.mark.parametrize("answer", NO_ANSWER)
+    def test_an_event_under_the_id_is_shown_and_the_status_stays(
+        self, client_no_mocks, proxy, answer
+    ):
+        proxy.create_answer = answer
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == expected_status(answer)
+        data = response.json()
+        assert set(data) == CREATE_KEYS
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["requested_event_id"] == "0a1v9"
+        assert data["event_id_state"] == "exists"
+        assert data["existing_event"] == proxy.events["0a1v9"]
+        assert data["warnings"] == []
+        was = error_of_an_update(client_no_mocks, proxy)
+        assert data["error"].startswith(was)
+        assert "existing_event" in data["error"][len(was):]
+
+    @pytest.mark.parametrize("answer", NO_ANSWER)
+    @pytest.mark.parametrize("named_by_caller", [True, False])
+    def test_a_deleted_event_under_the_id_is_reported_as_deleted(
+        self, client_no_mocks, proxy, answer, named_by_caller, monkeypatch
+    ):
+        if not named_by_caller:
+            monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "cancelled", "summary": "Gone"}
+        proxy.create_answer = answer
+        response = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {}))
+        assert response.status_code == expected_status(answer)
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["event_id_state"] == "deleted"
+        assert data["existing_event"]["status"] == "cancelled"
+        was = error_of_an_update(client_no_mocks, proxy)
+        assert data["error"].startswith(was)
+        assert "deleted" in data["error"][len(was):]
+
+
+class TestAnOlderProxyAndNoUsableAnswer:
+    """The id never reached Google, so the read finds nothing while the event
+    is on the calendar under another id. "Not found" must not become "failed"
+    or "not created"."""
+
+    @pytest.mark.parametrize("answer", LOST_ANSWERS)
+    @pytest.mark.parametrize("named_by_caller", [True, False])
+    def test_a_lost_answer_stays_unknown(
+        self, client_no_mocks, older_proxy, answer, named_by_caller
+    ):
+        older_proxy.create_answer = answer
+        response = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {}))
+        # The create did land, under Google's id.
+        assert list(older_proxy.events) == ["googlechosen001"]
+        assert older_proxy.methods == ["POST", "GET"]
+        assert response.status_code == 504
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["requested_event_id"] == older_proxy.sent_ids[0]
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["existing_event"] is None
+        assert data["error"].startswith("Outcome unknown: ")
+        assert data["error"] == error_of_an_update(client_no_mocks, older_proxy)
+
+    @pytest.mark.parametrize("answer", SERVER_ERRORS)
+    def test_a_5xx_is_answered_as_it_was(self, client_no_mocks, older_proxy, answer):
+        older_proxy.create_answer = answer
+        response = create(client_no_mocks)
+        assert response.status_code == 502
+        data = response.json()
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["error"] == error_of_an_update(client_no_mocks, older_proxy)

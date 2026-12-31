@@ -84,6 +84,16 @@ EVENT_WRITES = {
     "patch": ("PATCH", EVENT_PATH, {"summary": "Renamed"}),
     "respond": ("POST", f"{EVENT_PATH}/respond", {"response_status": "accepted"}),
 }
+
+
+def requests_for(write: str, read_back: bool = True) -> list[str]:
+    """What the proxy receives for one write whose answer was lost, could not
+    be read or was a 5xx: the write, once. After a create, one read follows,
+    of the event by the id the create was sent under (issue #18)."""
+    method = EVENT_WRITES[write][0]
+    return [method, "GET"] if write == "create" and read_back else [method]
+
+
 BULK_OPS = {
     "update": {
         "operation": "update", "event_id": "e1", "calendar_id": "primary", "updates": EVENT_BODY,
@@ -155,14 +165,14 @@ class TestSingleEventWrites:
         assert data["error"].startswith("Outcome unknown: ")
         assert UNKNOWN_MESSAGE in data["error"]
         assert "before retrying" in data["error"]
-        assert len(proxy.sent) == 1  # no retry, nothing compensating
+        assert proxy.sent == requests_for(write)  # no retry, nothing compensating
 
     def test_backend_error_is_still_a_definite_failure(self, client_no_mocks, proxy, write):
         proxy.write = (502, NOT_SENT)
         response = send(client_no_mocks, *EVENT_WRITES[write])
         assert response.status_code == 502
         assert "Outcome unknown" not in response.json()["error"]
-        assert len(proxy.sent) == 1
+        assert proxy.sent == requests_for(write)
 
 
 class TestDelete:
@@ -346,7 +356,7 @@ class TestNoReadableAnswerToAWrite:
         assert data["success"] is False
         assert data["error"].startswith("Outcome unknown: ")
         assert "before retrying" in data["error"]
-        assert len(proxy.sent) == 1
+        assert proxy.sent == requests_for(write)
 
     def test_delete_with_the_event_still_present_is_unknown(
         self, client_no_mocks, proxy, error
@@ -496,7 +506,7 @@ class TestRealSocket:
         response = send(client_no_mocks, method, path, body)
         assert response.status_code == 504
         assert response.json()["error"].startswith("Outcome unknown: ")
-        assert [command for command, _ in hanging_proxy.received] == [method]
+        assert [command for command, _ in hanging_proxy.received] == requests_for(write)
         assert json.loads(hanging_proxy.received[0][1])  # the whole body arrived
 
     def test_delete(self, client_no_mocks, hanging_proxy):
@@ -559,7 +569,7 @@ class TestSuccessStatusWithAnUnreadableBody:
         assert data["event"] is None
         assert data["error"].startswith("Outcome unknown: The proxy answered 200")
         assert "before retrying" in data["error"]
-        assert len(proxy.sent) == 1
+        assert proxy.sent == requests_for(write)
 
     @pytest.mark.parametrize("status", [201, 202, 203, 204, 206, 299])
     @pytest.mark.parametrize("write", EVENT_WRITES)
@@ -568,7 +578,7 @@ class TestSuccessStatusWithAnUnreadableBody:
         response = send(client_no_mocks, *EVENT_WRITES[write])
         assert response.status_code == 504
         assert response.json()["error"].startswith(f"Outcome unknown: The proxy answered {status}")
-        assert len(proxy.sent) == 1
+        assert proxy.sent == requests_for(write)
 
     @pytest.mark.parametrize("body", UNREADABLE_BODIES)
     def test_delete_with_the_event_still_present_is_unknown(self, client_no_mocks, proxy, body):
@@ -819,7 +829,7 @@ class TestRealSocketUnreadableAnswer:
         assert data["event"] is None
         assert data["error"].startswith("Outcome unknown: ")
         assert "before retrying" in data["error"]
-        assert [command for command, _ in unreadable_proxy.received] == [method]
+        assert [command for command, _ in unreadable_proxy.received] == requests_for(write)
         assert json.loads(unreadable_proxy.received[0][1])  # the whole body arrived
 
     def test_delete_with_the_event_still_present(self, client_no_mocks, unreadable_proxy):
@@ -873,7 +883,9 @@ class TestRealSocketUndecodableErrorAnswer:
         assert "Outcome unknown" not in data["error"]
         assert f"answered {status}" in data["error"]
         assert "could not be decoded" in data["error"]
-        assert [command for command, _ in undecodable_proxy.received] == [method]
+        assert [command for command, _ in undecodable_proxy.received] == requests_for(
+            write, read_back=status >= 500
+        )
 
     @pytest.mark.parametrize("status", [403, 404])
     def test_a_refused_delete_is_failed_and_is_not_re_read(
@@ -906,7 +918,7 @@ class TestRealSocketUndecodableErrorAnswer:
         assert data["success"] is False
         assert data["error"].startswith("Outcome unknown: ")
         assert "could not be decoded" in data["error"]
-        assert [command for command, _ in undecodable_proxy.received] == [method]
+        assert [command for command, _ in undecodable_proxy.received] == requests_for(write)
 
     def test_a_delete_answered_502_with_the_event_still_present_is_unknown(
         self, client_no_mocks, undecodable_proxy

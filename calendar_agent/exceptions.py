@@ -45,6 +45,18 @@ class ProxyRequestError(ProxyError):
         self.status_code = status_code
 
 
+class ProxyServerError(ProxyError):
+    """Raised when the proxy answers with a 5xx status.
+
+    Handled as a plain ``ProxyError`` (an upstream failure, 502) everywhere
+    but one place: after a create, where Google can have made the event
+    before it failed, the event is read back by the id the create was sent
+    under (issue #18). A request that could not be connected, and any other
+    transport failure, stays a plain ``ProxyError``."""
+
+    pass
+
+
 class ProxyOutcomeUnknownError(ProxyError):
     """Raised when it is not known what became of a request.
 
