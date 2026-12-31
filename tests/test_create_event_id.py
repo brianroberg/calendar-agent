@@ -521,6 +521,34 @@ class TestAfterNoUsableAnswerTheEventIsReadByItsId:
         assert proxy.methods.count("POST") == 1
 
 
+# A calendar that is not the literal "primary" (made up).
+OTHER_CALENDAR = "made-up-team@group.calendar.example"
+
+
+class TestTheReadGoesToTheCalendarTheCreateWentTo:
+    """Creates go to calendars named by id, not to the path "primary". The
+    read after one must ask that same calendar, or it finds nothing there
+    and can find another calendar's event (review of pull request #22,
+    item 4)."""
+
+    @pytest.mark.parametrize("answer", [*NO_ANSWER, pytest.param((409, ID_IN_USE), id="409")])
+    @pytest.mark.parametrize("named_by_caller", [True, False])
+    def test_the_read_names_the_calendar_of_the_create(
+        self, client_no_mocks, proxy, answer, named_by_caller
+    ):
+        proxy.create_answer = answer
+        client_no_mocks.post(
+            f"/calendars/{OTHER_CALENDAR}/events",
+            json=BODY,
+            params={"event_id": "0a1v9"} if named_by_caller else None,
+        )
+        (sent_id,) = proxy.sent_ids
+        assert [(method, path) for method, path, _ in proxy.requests] == [
+            ("POST", f"/calendar/v3/calendars/{OTHER_CALENDAR}/events"),
+            ("GET", f"/calendar/v3/calendars/{OTHER_CALENDAR}/events/{sent_id}"),
+        ]
+
+
 class TestAfterNoUsableAnswerToACreateUnderTheCallersId:
     """An event found under an id the caller named may be from an earlier
     send, so it is shown, and this create is not reported as having made it."""
