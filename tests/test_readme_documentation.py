@@ -448,3 +448,19 @@ def test_claude_md_tells_maintainers_how_event_ids_on_create_work(subtests):
     ):
         with subtests.test(needle=needle):
             assert needle in claude_md
+
+
+def test_readme_says_when_a_409_to_a_create_is_answered_504(subtests):
+    """Under an id this server chose, a 409 whose read shows neither the
+    event nor a deleted one is answered 504; three places say so."""
+    readme = README_PATH.read_text()
+    row_409 = re.search(r"^\| `409` \| .*$", readme, flags=re.MULTILINE).group(0)
+    row_504 = re.search(r"^\| `504` \| .*$", readme, flags=re.MULTILINE).group(0)
+    with subtests.test("the 409 row"):
+        assert "`504`" in row_409
+    with subtests.test("the 504 row"):
+        assert "`409`" in row_504
+    with subtests.test("the section on the id"):
+        assert "very probably on the calendar under `requested_event_id`" in (
+            " ".join(_readme_create_section().split())
+        )

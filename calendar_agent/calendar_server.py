@@ -807,7 +807,10 @@ EVENT_ID_STATE_MEANINGS: dict[EventIdState, str] = {
     EventIdState.UNCONFIRMED: (
         "the create was not answered with a success, and nothing in this "
         "answer shows an event with requested_event_id. After a 504 or a "
-        "502 that is not a sign that the create failed"
+        "502 that is not a sign that the create failed. A 409 from the "
+        "proxy to a create under an id this server chose is answered 504 "
+        "with this state when a read by the id shows neither the event nor "
+        "a deleted one"
     ),
 }
 
@@ -1469,6 +1472,30 @@ async def create_event(
                     "The event was read back under the id this server chose for "
                     "it, so it was created."
                 ],
+            )
+        if id_in_use and event_id is None and state is EventIdState.UNCONFIRMED:
+            # The id was made here for this create and sent once, so a 409
+            # for it is not a refusal like another: the event this create
+            # made very probably holds the id, and the read did not show it
+            # (or a deleted one). Callers read a 4xx as "not made", so this
+            # is answered as an unknown create is.
+            return JSONResponse(
+                status_code=504,
+                content=EventCreateResponse(
+                    success=False,
+                    event=None,
+                    error=(
+                        f"Outcome unknown: the proxy answered 409 to this create ({e}), "
+                        "which is how Google refuses an event id that is already in "
+                        "use. The id was chosen by this server for this request and "
+                        "sent once, so an event made by this request very probably "
+                        "exists under requested_event_id; a read by that id did not "
+                        "show it. Look the event up, by that id and in a list or "
+                        "search, before creating it again."
+                    ),
+                    requested_event_id=requested_id,
+                    event_id_state=state,
+                ).model_dump(),
             )
         if id_in_use:
             error = f"Event id already in use: the proxy answered 409 ({e}). " + {

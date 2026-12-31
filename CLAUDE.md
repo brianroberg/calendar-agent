@@ -251,8 +251,13 @@ uv run pytest --cov=calendar_agent  # With coverage
   200, `created`, one entry in `warnings`. Under an id the caller named it
   may be an earlier send's, so the status stays (409, 504 or 502), the state
   is `exists` and the event goes in `existing_event`, not in `event`
-- The 409 answer is returned by the route itself; `error_status_code` still
-  maps a proxy 409 on the other writes to 502
+- A 409 under an id chosen in this request whose read shows neither the
+  event nor a cancelled one is answered 504 with an `Outcome unknown:`
+  error (review of pull request #22): the id was sent once, so the event
+  this create made very probably holds it, and callers read a 4xx as "not
+  made". Under an id the caller named the same proxy answer stays a 409
+- The 409 and that 504 are returned by the route itself; `error_status_code`
+  still maps a proxy 409 on the other writes to 502
 - An `id` in the request body stays in `GOOGLE_READ_ONLY_EVENT_FIELDS` and is
   dropped: a fetched event posted back as a create must make a new event
 - The answer has no top-level `id` or `event_id`: the workspace's create

@@ -613,6 +613,9 @@ def answer_normally(proxy: StandInProxy) -> None:
     proxy.read_answer = None
 
 
+# Reads after a 409 that show neither an event under the id nor a deleted one.
+READS_THAT_SHOW_NOTHING = [pytest.param((404, NOT_FOUND), id="not-found"), *UNREADABLE_READS]
+
 IN_USE_ANSWERS = [
     pytest.param(ID_IN_USE, id="googles-409"),
     pytest.param({"error": "backend_error", "message": "Conflict"}, id="another-409"),
@@ -730,18 +733,13 @@ class TestAnIdAlreadyInUse:
         assert "is on the calendar" not in data["error"]
         assert data["warnings"] == []
 
-    @pytest.mark.parametrize(
-        "read", [pytest.param((404, NOT_FOUND), id="not-found"), *UNREADABLE_READS]
-    )
-    @pytest.mark.parametrize("named_by_caller", [True, False])
-    def test_what_holds_it_cannot_be_read(
-        self, client_no_mocks, proxy, read, named_by_caller, monkeypatch
+    @pytest.mark.parametrize("read", READS_THAT_SHOW_NOTHING)
+    def test_under_the_callers_id_what_holds_it_cannot_be_read(
+        self, client_no_mocks, proxy, read
     ):
-        if not named_by_caller:
-            monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
         proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Earlier"}
         proxy.read_answer = read
-        response = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {}))
+        response = create(client_no_mocks, event_id="0a1v9")
         assert proxy.methods == ["POST", "GET"]
         assert response.status_code == 409
         data = response.json()
@@ -752,6 +750,39 @@ class TestAnIdAlreadyInUse:
         assert "already in use" in data["error"]
         assert "not known" in data["error"]
         assert "is on the calendar" not in data["error"]
+
+    @pytest.mark.parametrize("read", READS_THAT_SHOW_NOTHING)
+    @pytest.mark.parametrize("body", IN_USE_ANSWERS)
+    def test_under_an_id_chosen_here_an_unreadable_409_is_an_unknown_outcome(
+        self, client_no_mocks, proxy, body, read, monkeypatch
+    ):
+        """The id was made for this create and sent once, so a 409 for it
+        means the event this create made is very probably there. When the
+        read does not show it, the answer is the one an unknown create gets
+        (504), not a refusal: callers read a 4xx as "not made"."""
+        monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        proxy.create_answer = (409, body)  # the insert is applied, then refused
+        proxy.read_answer = read
+        response = create(client_no_mocks)
+        assert list(proxy.events) == ["0a1v9"]  # the event is there
+        assert proxy.methods == ["POST", "GET"]
+        assert response.status_code == 504
+        data = response.json()
+        assert set(data) == CREATE_KEYS
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["requested_event_id"] == "0a1v9"
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["existing_event"] is None
+        assert data["warnings"] == []
+        error = data["error"]
+        assert error.startswith("Outcome unknown: the proxy answered 409 to this create (")
+        assert "chosen by this server for this request and sent once" in error
+        assert "very probably exists under requested_event_id" in error
+        assert "before creating it again" in error
+        assert "is on the calendar" not in error
+        if isinstance(body, dict):
+            assert body["message"] in error
 
     @pytest.mark.parametrize("body", IN_USE_ANSWERS)
     def test_a_live_event_under_an_id_chosen_here_is_this_creates(
@@ -911,6 +942,14 @@ def test_what_every_answer_to_a_create_keeps_to(client_no_mocks, monkeypatch, su
                 assert create_answer == (409, ID_IN_USE) or (
                     create_answer is None and passes_ids and before != "none"
                 )
+            # Under an id chosen here a 409 is given only with a deleted
+            # event to show. Without one, and without the event, the proxy's
+            # 409 is answered as an unknown outcome.
+            if response.status_code == 409 and not named:
+                assert state == "deleted"
+            if create_answer == (409, ID_IN_USE) and not named and state == "unconfirmed":
+                assert response.status_code == 504
+                assert data["error"].startswith("Outcome unknown: ")
     assert cases == 2 * 16 * 6 * (2 * 3 + 2 * 1)
 
 
