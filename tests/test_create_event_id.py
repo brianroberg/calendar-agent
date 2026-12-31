@@ -729,6 +729,34 @@ class TestWhatIsSaidOfAnEventUnderTheCallersId:
         assert "may be under another id" not in data["error"]
         assert "not known" not in data["error"]
 
+    @pytest.mark.parametrize("answer", [*NO_ANSWER, *NOT_SENT_ANSWERS])
+    @pytest.mark.parametrize("before", ["confirmed", "cancelled"])
+    def test_the_added_sentence_is_set_off_from_the_proxys_message(
+        self, client_no_mocks, proxy, answer, before
+    ):
+        """The proxy's 5xx messages do not end in a full stop; its "outcome
+        unknown" text does. Either way one full stop and one space come
+        before what is added (review of pull request #22, item 11)."""
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": before, "summary": "Older"}
+        proxy.create_applies = False
+        proxy.create_answer = answer
+        error = create(client_no_mocks, event_id="0a1v9").json()["error"]
+        was = error_of_an_update(client_no_mocks, proxy)
+        added = "An event is on the calendar" if before == "confirmed" else "The requested id belongs"
+        separator = " " if was.endswith(".") else ". "
+        assert error.startswith(f"{was}{separator}{added}")
+        assert ".." not in error
+        assert ". ." not in error
+
+    def test_a_message_without_a_full_stop_gets_one(self, client_no_mocks, proxy):
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        proxy.create_answer = (500, GOOGLE_FAILED)
+        error = create(client_no_mocks, event_id="0a1v9").json()["error"]
+        assert error == (
+            "Proxy error: Proxy server error: Backend Error. "
+            f"{EXISTS_SENTENCE} {MAY_BE_ELSEWHERE_SENTENCE}"
+        )
+
     def test_a_google_error_is_not_read_as_not_sent(self, client_no_mocks, proxy):
         """The words for "not sent" are api-proxy's own; a failure that does
         not carry them gets the sentence that claims less."""

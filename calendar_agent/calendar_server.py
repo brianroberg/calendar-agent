@@ -1035,6 +1035,12 @@ def proxy_says_not_sent(e: Exception) -> bool:
     )
 
 
+def followed_by(error: str, sentence: str) -> str:
+    """``error``, then ``sentence``, with a full stop between them when the
+    error does not end in one (the proxy's 5xx messages do not)."""
+    return f"{error}{' ' if error.endswith(('.', '!', '?')) else '. '}{sentence}"
+
+
 # The statuses Google gives an event that is on the calendar. `cancelled` is a
 # deleted event, which a read by id goes on returning for a while.
 LIVE_EVENT_STATUSES = frozenset({"confirmed", "tentative"})
@@ -1540,18 +1546,22 @@ async def create_event(
             # Under an id the caller named. What is established is that an
             # event is under the id. Behind a proxy that drops ids it is an
             # older event, and one this request made is under another id.
-            error += (
-                " An event is on the calendar under the requested id and is "
+            error = followed_by(
+                error,
+                "An event is on the calendar under the requested id and is "
                 "shown in existing_event. "
-            ) + (
-                "The proxy says this request was not sent, so this request did "
-                "not make it."
-                if proxy_says_not_sent(e)
-                else "This answer does not show that this request made it, and an "
-                "event this request made may be under another id."
+                + (
+                    "The proxy says this request was not sent, so this request "
+                    "did not make it."
+                    if proxy_says_not_sent(e)
+                    else "This answer does not show that this request made it, "
+                    "and an event this request made may be under another id."
+                ),
             )
         elif state is EventIdState.DELETED:
-            error += " The requested id belongs to a deleted event, shown in existing_event."
+            error = followed_by(
+                error, "The requested id belongs to a deleted event, shown in existing_event."
+            )
         body = EventCreateResponse(
             success=False,
             event=None,
