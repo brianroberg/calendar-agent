@@ -1520,9 +1520,11 @@ async def create_event(
                 ).model_dump(),
             )
         if id_in_use:
-            error = f"Event id already in use: the proxy answered 409 ({e}). " + {
+            # The proxy's words and what the read showed, and no cause: a
+            # proxy that drops ids never showed Google the id.
+            error = f"The proxy answered 409 to this create ({e}). " + {
                 EventIdState.EXISTS: (
-                    "An event with the requested id is on the calendar and is "
+                    "An event is on the calendar under the requested id and is "
                     "shown in existing_event."
                 ),
                 EventIdState.DELETED: (
@@ -1530,8 +1532,8 @@ async def create_event(
                     "existing_event."
                 ),
                 EventIdState.UNCONFIRMED: (
-                    "A read of the event by that id did not show it, so what "
-                    "holds the id is not known."
+                    "A read of the event by the requested id did not show an "
+                    "event."
                 ),
             }[state]
         elif state is EventIdState.EXISTS:

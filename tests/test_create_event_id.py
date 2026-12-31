@@ -848,7 +848,11 @@ class TestSendingACreateAgainUnderTheSameId:
         assert data["event_id_state"] == "exists"
         assert data["existing_event"] == proxy.events[event_id]
         assert data["existing_event"]["summary"] == BODY["summary"]
-        assert "already in use" in data["error"]
+        assert data["error"] == (
+            "The proxy answered 409 to this create (The requested identifier "
+            "already exists.). An event is on the calendar under the requested "
+            "id and is shown in existing_event."
+        )
         assert data["warnings"] == []
 
     def test_when_the_first_one_did_not_land_the_event_is_made_once(
@@ -948,9 +952,43 @@ class TestAnIdAlreadyInUse:
         assert data["event"] is None
         assert data["event_id_state"] == "unconfirmed"
         assert data["existing_event"] is None
-        assert "already in use" in data["error"]
-        assert "not known" in data["error"]
-        assert "is on the calendar" not in data["error"]
+        assert data["error"] == (
+            "The proxy answered 409 to this create (The requested identifier "
+            "already exists.). A read of the event by the requested id did not "
+            "show an event."
+        )
+
+    def test_the_words_claim_only_what_the_proxy_said(self, client_no_mocks, older_proxy):
+        """A proxy that drops ids never showed Google the id, so a 409 from
+        it is not Google saying the id is in use. The answer repeats the
+        proxy's words and the result of the read, and adds no cause (review
+        of pull request #22, item 10)."""
+        older_proxy.create_applies = False
+        older_proxy.create_answer = (409, {"error": "backend_error", "message": "Conflict"})
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert response.status_code == 409
+        data = response.json()
+        assert data["event_id_state"] == "unconfirmed"
+        assert data["error"] == (
+            "The proxy answered 409 to this create (Conflict). A read of the "
+            "event by the requested id did not show an event."
+        )
+        assert "in use" not in data["error"]
+        assert "holds" not in data["error"]
+
+    @pytest.mark.parametrize("named_by_caller", [True, False])
+    def test_the_words_for_a_deleted_event(
+        self, client_no_mocks, proxy, named_by_caller, monkeypatch
+    ):
+        if not named_by_caller:
+            monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "cancelled", "summary": "Gone"}
+        data = create(client_no_mocks, **({"event_id": "0a1v9"} if named_by_caller else {})).json()
+        assert data["error"] == (
+            "The proxy answered 409 to this create (The requested identifier "
+            "already exists.). The requested id belongs to a deleted event, "
+            "shown in existing_event."
+        )
 
     @pytest.mark.parametrize("read", READS_THAT_SHOW_NOTHING)
     @pytest.mark.parametrize("body", IN_USE_ANSWERS)
