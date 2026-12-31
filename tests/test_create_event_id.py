@@ -765,6 +765,29 @@ class TestWhatIsSaidOfAnEventUnderTheCallersId:
             f"{EXISTS_SENTENCE} {MAY_BE_ELSEWHERE_SENTENCE}"
         )
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            pytest.param("Backend Error: the reply was not sent", id="not-sent-in-other-words"),
+            pytest.param("not sent", id="the-two-words-alone"),
+            pytest.param("The Request Was Not Sent", id="another-case"),
+            pytest.param("THE WRITE WAS NOT SENT", id="upper-case"),
+        ],
+    )
+    def test_only_api_proxys_own_words_in_its_own_case_are_read_as_not_sent(
+        self, client_no_mocks, proxy, message
+    ):
+        """A looser match would tell more callers "this request did not make
+        it", which is the dangerous side. The match is to api-proxy's two
+        phrases as it writes them (second review of pull request #22,
+        item 3)."""
+        proxy.events["0a1v9"] = {"id": "0a1v9", "status": "confirmed", "summary": "Older"}
+        proxy.create_answer = (500, {"error": "backend_error", "message": message})
+        data = create(client_no_mocks, event_id="0a1v9").json()
+        assert data["event_id_state"] == "exists"
+        assert NOT_SENT_SENTENCE not in data["error"]
+        assert data["error"].endswith(f"{EXISTS_SENTENCE} {MAY_BE_ELSEWHERE_SENTENCE}")
+
     def test_a_google_error_is_not_read_as_not_sent(self, client_no_mocks, proxy):
         """The words for "not sent" are api-proxy's own; a failure that does
         not carry them gets the sentence that claims less."""
