@@ -299,6 +299,11 @@ NOT_CONNECTED = [
     httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError,
     httpx.UnsupportedProtocol, httpx.LocalProtocolError,
 ]
+# Each hop answered the write with a redirect instead of acting on it. The
+# client does not follow redirects, so httpx does not raise this today; it is
+# here so that moving it to the "unknown" side takes a deliberate change to
+# this list (issue #19).
+REDIRECTED = [httpx.TooManyRedirects]
 
 
 @pytest.mark.parametrize("error", DROPPED + UNDECODABLE)
@@ -378,9 +383,10 @@ class TestNoReadableAnswerToAWrite:
         assert proxy.sent == ["GET"]
 
 
-@pytest.mark.parametrize("error", NOT_CONNECTED)
-class TestWriteThatNeverLeft:
-    """The four dropped-connection errors are named; these are not among them."""
+@pytest.mark.parametrize("error", NOT_CONNECTED + REDIRECTED)
+class TestWriteThatStaysFailed:
+    """The errors that mean "unknown" are named one by one in the client; these
+    are not among them."""
 
     @pytest.mark.parametrize("write", EVENT_WRITES)
     def test_single_event_write_stays_failed(self, client_no_mocks, proxy, write, error):
