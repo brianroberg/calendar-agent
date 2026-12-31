@@ -20,6 +20,7 @@ import functools
 import itertools
 import json
 import re
+import uuid
 
 import httpx
 import pytest
@@ -188,6 +189,18 @@ class TestTheServerChoosesAnId:
         ((method, path, body),) = proxy.requests
         assert (method, path) == ("POST", "/calendar/v3/calendars/primary/events")
         assert {k: v for k, v in body.items() if k != "id"} == BODY
+
+    def test_the_id_is_a_random_uuid(self, client_no_mocks, proxy):
+        """Version 4, which is made of random bits; version 1 is made from
+        the host's address and the clock (review of pull request #22,
+        item 7)."""
+        for _ in range(5):
+            create(client_no_mocks)
+        for sent_id in proxy.sent_ids:
+            assert len(sent_id) == 32
+            parsed = uuid.UUID(hex=sent_id)
+            assert parsed.version == 4
+            assert parsed.variant == uuid.RFC_4122
 
     def test_each_create_gets_its_own_id(self, client_no_mocks, proxy):
         for _ in range(20):
