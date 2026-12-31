@@ -7,10 +7,13 @@ been applied, so reporting it as failed invites a retry and a duplicate event.
 The same holds one step nearer, when the connection to the proxy itself breaks
 after the write was sent.
 
+An answer that arrives but cannot be read is the same case again (issue #19):
+the write went out, so its outcome is unknown.
+
 These tests run the real routes and the real proxy client; the HTTP transport
 to the proxy is replaced by a handler that records what was sent, or, in
-``TestRealSocket``, the proxy is a loopback server that takes the request and
-hangs up.
+``TestRealSocket`` and ``TestRealSocketUnreadableAnswer``, the proxy is a
+loopback server that takes the request and hangs up or answers unreadably.
 """
 
 import functools
@@ -288,6 +291,9 @@ def test_a_read_is_a_plain_failure(client_no_mocks, proxy, path):
 DROPPED = [
     httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError,
 ]
+# An answer arrived, so the write was sent, but its body could not be decoded
+# (issue #19).
+UNDECODABLE = [httpx.DecodingError]
 # Nothing was written to the proxy.
 NOT_CONNECTED = [
     httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError,
@@ -295,8 +301,11 @@ NOT_CONNECTED = [
 ]
 
 
-@pytest.mark.parametrize("error", DROPPED)
-class TestConnectionToTheProxyDropped:
+@pytest.mark.parametrize("error", DROPPED + UNDECODABLE)
+class TestNoReadableAnswerToAWrite:
+    """The write may have reached the proxy (the connection dropped) or did
+    reach it (an answer came back that could not be decoded)."""
+
     @pytest.mark.parametrize("write", EVENT_WRITES)
     def test_single_event_write_is_unknown_and_sent_once(
         self, client_no_mocks, proxy, write, error
@@ -474,4 +483,109 @@ class TestRealSocket:
         hanging_proxy.hang_up_on_reads = True
         response = send(client_no_mocks, "GET", EVENT_PATH)
         assert response.status_code == 502
+        assert "Outcome unknown" not in response.json()["error"]
+
+
+def test_an_undecodable_answer_is_not_called_a_broken_connection(client_no_mocks, proxy):
+    """The proxy answered; telling the caller the connection broke would be untrue."""
+    proxy.write = httpx.DecodingError
+    error = send(client_no_mocks, *EVENT_WRITES["create"]).json()["error"]
+    assert error.startswith("Outcome unknown: ")
+    assert "could not be decoded" in error
+    assert "connection" not in error
+
+
+# What a loopback proxy can answer a write with that cannot be read:
+# (extra headers, body).
+UNREADABLE_ANSWERS = {
+    # httpx raises DecodingError while reading it.
+    "undecodable": ({"Content-Encoding": "gzip"}, b"this is not gzip"),
+}
+
+
+class _UnreadableAnswerHandler(BaseHTTPRequestHandler):
+    """Reads the whole request, records it, and answers a write with a complete
+    200 whose body cannot be read (``server.unreadable``). A GET is answered
+    with the event unless ``server.unreadable_reads``."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _take(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.received.append((self.command, body))
+        self.close_connection = True
+        readable = self.command == "GET" and not self.server.unreadable_reads
+        headers, content = ({}, json.dumps(EVENT).encode()) if readable else self.server.unreadable
+        self.send_response(200)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _take
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture(params=UNREADABLE_ANSWERS)
+def unreadable_proxy(request, monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UnreadableAnswerHandler)
+    server.daemon_threads = True
+    server.received = []
+    server.unreadable = UNREADABLE_ANSWERS[request.param]
+    server.unreadable_reads = False
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(
+        calendar_server,
+        "get_calendar_client",
+        lambda: CalendarProxyClient(
+            proxy_url=f"http://127.0.0.1:{server.server_port}", api_key="k"
+        ),
+    )
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+class TestRealSocketUnreadableAnswer:
+    """A whole 200 came back for a write, over a real connection, and could not
+    be read (issue #19)."""
+
+    @pytest.mark.parametrize("write", EVENT_WRITES)
+    def test_single_event_write(self, client_no_mocks, unreadable_proxy, write):
+        method, path, body = EVENT_WRITES[write]
+        response = send(client_no_mocks, method, path, body)
+        assert response.status_code == 504
+        data = response.json()
+        assert data["success"] is False
+        assert data["event"] is None
+        assert data["error"].startswith("Outcome unknown: ")
+        assert "before retrying" in data["error"]
+        assert [command for command, _ in unreadable_proxy.received] == [method]
+        assert json.loads(unreadable_proxy.received[0][1])  # the whole body arrived
+
+    def test_delete_with_the_event_still_present(self, client_no_mocks, unreadable_proxy):
+        response = send(client_no_mocks, "DELETE", EVENT_PATH)
+        assert response.status_code == 504
+        assert response.json()["outcome"] == "unknown"
+        assert [command for command, _ in unreadable_proxy.received] == ["DELETE", "GET"]
+
+    def test_bulk_stops_at_the_item(self, client_no_mocks, unreadable_proxy):
+        operations = [BULK_OPS["update"], BULK_OPS["patch"] | {"event_id": "e2"}]
+        response = send(client_no_mocks, "POST", "/bulk-actions", {"operations": operations})
+        assert response.status_code == 504
+        assert [r["outcome"] for r in response.json()["results"]] == ["unknown", "not_attempted"]
+        assert [command for command, _ in unreadable_proxy.received] == ["PUT"]
+
+    def test_a_read_is_not_reported_as_unknown(self, client_no_mocks, unreadable_proxy):
+        """A read changed nothing; this change leaves its answer as it was."""
+        unreadable_proxy.unreadable_reads = True
+        response = send(client_no_mocks, "GET", EVENT_PATH)
+        assert response.status_code in (500, 502)
+        assert response.json()["success"] is False
         assert "Outcome unknown" not in response.json()["error"]

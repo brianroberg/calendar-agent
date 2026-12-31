@@ -127,6 +127,12 @@ DROPPED_CONNECTION_ERRORS = (
     httpx.RemoteProtocolError,
 )
 
+# An answer arrived, so the write was sent, but its body could not be decoded
+# (a Content-Encoding the bytes do not match, for example). Kept apart from the
+# errors above because the message for those speaks of a broken connection
+# (issue #19).
+UNDECODABLE_ANSWER_ERRORS = (httpx.DecodingError,)
+
 
 class CalendarProxyClient:
     """Client for making authenticated requests to the Calendar API proxy."""
@@ -220,7 +226,7 @@ class CalendarProxyClient:
         so that it covers every write; a read that gets the same answer changed
         nothing and stays an ordinary upstream failure. A connection that
         breaks under a write is the same case one step nearer, and is treated
-        the same way.
+        the same way; so is an answer to a write that cannot be decoded.
         """
         kwargs: dict[str, Any] = {"headers": self._get_headers()}
         if params is not None:
@@ -255,6 +261,12 @@ class CalendarProxyClient:
                     f"({type(e).__name__}); the write may have been applied, or may "
                     "still be if it is approved later. Verify by re-reading the "
                     "resource before retrying."
+                ) from e
+            if method != "get" and isinstance(e, UNDECODABLE_ANSWER_ERRORS):
+                raise ProxyOutcomeUnknownError(
+                    "The proxy answered, but its answer could not be decoded "
+                    f"({type(e).__name__}); the write was sent and may have been "
+                    "applied. Verify by re-reading the resource before retrying."
                 ) from e
             raise ProxyError(f"Proxy connection failed: {e}") from e
 
