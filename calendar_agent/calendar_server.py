@@ -26,11 +26,19 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from . import __version__
 from .auth import BearerAuthMiddleware, declare_bearer_scheme, settings_at_startup
@@ -45,6 +53,7 @@ from .calendar_utils import (
     get_event_time,
     get_time_range_rfc3339,
     is_all_day_event,
+    is_well_formed_event_id,
     new_event_id,
 )
 from .exceptions import (
@@ -328,6 +337,32 @@ def _require_forwardable_payload(event: EventFields, operation: str) -> EventFie
 
 class EventCreateRequest(EventFields):
     """Request body for creating a new event."""
+
+
+def _well_formed_event_id(value: str | None) -> str | None:
+    # Checked with the request, so a malformed id is a 422 before anything is
+    # sent. The words are fixed and do not repeat the value.
+    if value is not None and not is_well_formed_event_id(value):
+        raise ValueError(
+            "an event id must be 5 to 1024 characters, each a digit or a "
+            "lowercase letter from a to v"
+        )
+    return value
+
+
+# The `event_id` query parameter of a create (issue #18).
+CallerEventId = Annotated[
+    str | None,
+    Query(
+        description=(
+            "The id to create the event under, in place of one chosen by "
+            "this server: 5 to 1024 characters, each a digit or a lowercase "
+            "letter from a to v. Meant for sending a create again under the "
+            "requested_event_id of an earlier answer."
+        ),
+    ),
+    AfterValidator(_well_formed_event_id),
+]
 
 
 class EventUpdateRequest(EventCreateRequest):
@@ -1304,16 +1339,18 @@ async def create_event(
     calendar_id: str,
     event: EventCreateRequest,
     send_updates: str | None = None,
+    event_id: CallerEventId = None,
 ):
     """Create a new event in a calendar.
 
-    The create is sent with an id for the new event, chosen here
-    (``new_event_id``), and the answer names it as ``requested_event_id``
+    The create is sent with an id for the new event: the ``event_id`` query
+    parameter when the caller gives one, otherwise one chosen here
+    (``new_event_id``). The answer names it as ``requested_event_id``
     (issue #18). An ``id`` in the request body is dropped as before
     (``GOOGLE_READ_ONLY_EVENT_FIELDS``). Whether the event has the id is
     read from the event that comes back, not assumed: see ``EventIdState``.
     """
-    requested_id = new_event_id()
+    requested_id = event_id if event_id is not None else new_event_id()
     try:
         client = get_calendar_client()
         # Convert Pydantic model to dict, excluding None values

@@ -1,5 +1,6 @@
 """Utility functions for calendar operations."""
 
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, get_args
@@ -386,6 +387,20 @@ def find_free_slots(
 # ============================================================================
 # Event ids chosen before a create (issue #18)
 # ============================================================================
+
+
+# Google's rule for an event id the caller of events.insert chooses: "characters
+# allowed in the ID are those used in base32hex encoding, i.e. lowercase
+# letters a-v and digits 0-9" and "the length of the ID must be between 5 and
+# 1024 characters". api-proxy checks an id on a create against the same rule
+# and answers 422 otherwise. Used with fullmatch: `$` also matches before a
+# final newline.
+EVENT_ID_RULE = re.compile(r"[0-9a-v]{5,1024}")
+
+
+def is_well_formed_event_id(value: str) -> bool:
+    """Whether ``value`` may be sent to Google as the id of a new event."""
+    return EVENT_ID_RULE.fullmatch(value) is not None
 
 
 def new_event_id() -> str:

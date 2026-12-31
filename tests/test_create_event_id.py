@@ -324,3 +324,77 @@ def test_the_other_event_answers_gain_no_field(client, mock_proxy_client, method
     response = client.request(method, path, json=body)
     assert response.status_code == 200
     assert set(response.json()) == DETAIL_KEYS
+
+
+GOOD_IDS = [
+    pytest.param("0a1v9", id="five-characters"),
+    pytest.param("v" * 1024, id="1024-characters"),
+    pytest.param("0123456789abcdefghijklmnopqrstuv", id="the-whole-alphabet"),
+]
+BAD_IDS = [
+    pytest.param("", id="empty"),
+    pytest.param("0a1v", id="four-characters"),
+    pytest.param("v" * 1025, id="1025-characters"),
+    pytest.param("0a1vw", id="the-letter-w"),
+    pytest.param("0a1vz", id="the-letter-z"),
+    pytest.param("0A1V9", id="upper-case"),
+    pytest.param("0a1v9\n", id="newline-after"),
+    pytest.param("\n0a1v9", id="newline-before"),
+    pytest.param("0a1 v9", id="space"),
+    pytest.param("0a1v9_20310304", id="underscore"),
+    pytest.param("0a1-v9", id="hyphen"),
+    pytest.param("０a1v9", id="full-width-digit"),
+]
+
+
+class TestTheCallerNamesTheId:
+    """``?event_id=`` repeats a create under the id an earlier answer named."""
+
+    @pytest.mark.parametrize("event_id", GOOD_IDS)
+    def test_a_well_formed_id_is_the_one_sent(self, client_no_mocks, proxy, event_id):
+        response = create(client_no_mocks, event_id=event_id)
+        assert response.status_code == 200
+        assert proxy.sent_ids == [event_id]
+        data = response.json()
+        assert data["requested_event_id"] == event_id
+        assert data["event"]["id"] == event_id
+        assert data["event_id_state"] == "created"
+
+    @pytest.mark.parametrize("event_id", BAD_IDS)
+    def test_a_malformed_id_is_a_422_and_nothing_is_sent(
+        self, client_no_mocks, proxy, event_id
+    ):
+        response = create(client_no_mocks, event_id=event_id)
+        assert response.status_code == 422
+        data = response.json()
+        assert data["success"] is False
+        assert data["detail"][0]["loc"] == ["query", "event_id"]
+        assert "5 to 1024" in data["error"]
+        assert proxy.requests == []
+
+    def test_against_an_older_proxy_the_callers_id_is_reported_as_not_used(
+        self, client_no_mocks, older_proxy
+    ):
+        response = create(client_no_mocks, event_id="0a1v9")
+        assert response.status_code == 200
+        data = response.json()
+        assert older_proxy.sent_ids == ["0a1v9"]
+        assert data["requested_event_id"] == "0a1v9"
+        assert data["event"]["id"] == "googlechosen001"
+        assert data["event_id_state"] == "not_used"
+
+    @pytest.mark.parametrize(
+        "method,path,body",
+        [
+            ("PUT", f"{EVENTS_PATH}/e1", BODY),
+            ("PATCH", f"{EVENTS_PATH}/e1", {"summary": "Renamed"}),
+            ("DELETE", f"{EVENTS_PATH}/e1", None),
+            ("POST", f"{EVENTS_PATH}/e1/respond", {"response_status": "accepted"}),
+        ],
+    )
+    def test_no_other_write_takes_the_parameter(
+        self, client, mock_proxy_client, method, path, body
+    ):
+        response = client.request(method, path, json=body, params={"event_id": "0a1v9"})
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["query", "event_id"]
