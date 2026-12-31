@@ -549,6 +549,34 @@ class TestTheReadGoesToTheCalendarTheCreateWentTo:
         ]
 
 
+class TestATentativeEventIsOnTheCalendar:
+    """Google gives an event one of three statuses. "tentative" is an event
+    that is there, as "confirmed" is (review of pull request #22, item 5)."""
+
+    TENTATIVE = {"id": "0a1v9", "status": "tentative", "summary": "Maybe (made up)"}
+
+    @pytest.mark.parametrize("answer", [*NO_ANSWER, pytest.param((409, ID_IN_USE), id="409")])
+    def test_read_back_under_an_id_chosen_here_it_is_this_creates(
+        self, client_no_mocks, proxy, answer, monkeypatch
+    ):
+        monkeypatch.setattr(calendar_server, "new_event_id", lambda: "0a1v9")
+        proxy.create_answer = answer
+        proxy.read_answer = (200, self.TENTATIVE)
+        response = create(client_no_mocks)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["event_id_state"] == "created"
+        assert data["event"] == self.TENTATIVE
+
+    @pytest.mark.parametrize("answer", [*NO_ANSWER, pytest.param((409, ID_IN_USE), id="409")])
+    def test_read_back_under_the_callers_id_it_exists(self, client_no_mocks, proxy, answer):
+        proxy.create_answer = answer
+        proxy.read_answer = (200, self.TENTATIVE)
+        data = create(client_no_mocks, event_id="0a1v9").json()
+        assert data["event_id_state"] == "exists"
+        assert data["existing_event"] == self.TENTATIVE
+
+
 class TestAfterNoUsableAnswerToACreateUnderTheCallersId:
     """An event found under an id the caller named may be from an earlier
     send, so it is shown, and this create is not reported as having made it."""
