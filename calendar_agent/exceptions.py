@@ -52,8 +52,10 @@ class ProxyOutcomeUnknownError(ProxyError):
     proxy answers a write with a 502 whose ``error`` is
     ``backend_outcome_unknown`` (the request may have reached Google, but no
     complete answer came back), or when the connection to the proxy breaks
-    under a write (issue #13). Callers must verify by re-reading the resource,
-    not assume failure.
+    under a write (issue #13), or when the proxy's answer to a write arrived
+    and could not be read: it could not be decoded, or it was a 2xx whose body
+    is not a JSON object (issue #19). Callers must verify by re-reading the
+    resource, not assume failure.
 
     The subclass ProxyTimeoutError is raised for a read that timed out as well.
     That read changed nothing, but it is answered in the same words (504,
